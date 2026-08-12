@@ -8,6 +8,15 @@ import os
 import re
 from pathlib import Path
 
+import os
+
+# Site paths come from the environment so the code is not tied to one cluster.
+#   BENCHMARK_ROOT -- directory containing Time-Series-Library/ and PyOmniTS_v2/
+#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+_BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
+_DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
+
 # Define optimized resources for different model types
 RESOURCE_CONFIGS = {
     # Zero-shot models (inference only, faster)
@@ -90,8 +99,8 @@ def create_split_script(model_name, config, header, common_params, output_dir, r
     # Create new SBATCH header with optimized resources
     sbatch_header = f"""#!/bin/bash
 #SBATCH --job-name={model_name}_{dataset}_{clr_text}
-#SBATCH --output=/project2/fsun_106/kw_893/Forecasting/Time-Series-Library/scripts/microbiome/Limony_script/logs/{model_name}_{dataset}_{clr_text}_%j.out
-#SBATCH --error=/project2/fsun_106/kw_893/Forecasting/Time-Series-Library/scripts/microbiome/Limony_script/logs/{model_name}_{dataset}_{clr_text}_%j.err
+#SBATCH --output=$BENCHMARK_ROOT/Time-Series-Library/scripts/microbiome/Limony_script/logs/{model_name}_{dataset}_{clr_text}_%j.out
+#SBATCH --error=$BENCHMARK_ROOT/Time-Series-Library/scripts/microbiome/Limony_script/logs/{model_name}_{dataset}_{clr_text}_%j.err
 #SBATCH --time={resources['time']}
 #SBATCH --partition=gpu
 #SBATCH --nodes=1
@@ -111,10 +120,10 @@ eval "$(conda shell.bash hook)"
 conda activate tslib
 
 # Set working directory
-cd /project2/fsun_106/kw_893/Forecasting/Time-Series-Library
+cd $BENCHMARK_ROOT/Time-Series-Library
 
 # Create logs directory if it doesn't exist
-mkdir -p /project2/fsun_106/kw_893/Forecasting/Time-Series-Library/scripts/microbiome/Limony_script/logs
+mkdir -p $BENCHMARK_ROOT/Time-Series-Library/scripts/microbiome/Limony_script/logs
 
 # Script parameters
 {common_params}
@@ -167,7 +176,7 @@ echo ""
 
 def main():
     # Directory containing original scripts
-    script_dir = Path('/project2/fsun_106/kw_893/Forecasting/Time-Series-Library/scripts/microbiome/Limony_script')
+    script_dir = Path(_BENCHMARK_ROOT + '/Time-Series-Library/scripts/microbiome/Limony_script')
 
     # Find all Kingdom scripts
     original_scripts = sorted(script_dir.glob('*_Kingdom.sh'))

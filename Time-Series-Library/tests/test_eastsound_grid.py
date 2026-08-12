@@ -18,10 +18,19 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from data_provider.micro_loader import Dataset_EastSound
 
-DATA_ROOT = '/project2/fsun_106/kw_893/Forecasting/Data/Metagenomics_Sci_Data'
+import os
+
+# Site paths come from the environment so the code is not tied to one cluster.
+#   BENCHMARK_ROOT -- directory containing Time-Series-Library/ and PyOmniTS_v2/
+#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+_BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
+_DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
+
+DATA_ROOT = _DATA_ROOT + '/Metagenomics_Sci_Data'
 FOURH = 'mts_preprocessed_4h_backup.csv'
 HOURLY = 'mts_preprocessed.csv'
-PYOMNITS_VARIANTS = ('/project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2/'
+PYOMNITS_VARIANTS = (_BENCHMARK_ROOT + '/PyOmniTS_v2/'
                      'analysis_results/eastsound_split_variants.csv')
 
 

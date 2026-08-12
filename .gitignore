@@ -13,3 +13,8 @@ scripts/**/logs/
 __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
+
+# Per-run config records written by PyOmniTS utils/configs.py. They record what a run
+# was invoked with and are never read back into it (configs come from argparse), so
+# they are run output like storage/ and the SLURM logs -- and they embed site paths.
+PyOmniTS_v2/configs/

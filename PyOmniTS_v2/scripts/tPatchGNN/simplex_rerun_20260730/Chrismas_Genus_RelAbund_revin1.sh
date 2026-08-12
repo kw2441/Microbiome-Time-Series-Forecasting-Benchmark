@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=tPatchGNN_Chrismas_Genus_rerun
-#SBATCH --output=/project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2/scripts/tPatchGNN/simplex_rerun_20260730/logs/tPatchGNN_Chrismas_Genus_rerun_%A_%a.out
-#SBATCH --error=/project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2/scripts/tPatchGNN/simplex_rerun_20260730/logs/tPatchGNN_Chrismas_Genus_rerun_%A_%a.err
+#SBATCH --output=slurm-%x-%j.out
+#SBATCH --error=slurm-%x-%j.err
 #SBATCH --time=01:00:00
 #SBATCH --array=0-11
 #SBATCH --partition=gpu
@@ -10,8 +10,13 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=24G
 #SBATCH --gpus-per-task=a40:1
-#SBATCH --account=fsun_106
 
+# --- site configuration -------------------------------------------------------
+# Set these once per shell (see README). SBATCH_ACCOUNT is read by sbatch itself.
+: "${BENCHMARK_ROOT:?set BENCHMARK_ROOT to the directory containing PyOmniTS_v2/}"
+: "${DATA_ROOT:?set DATA_ROOT to the directory holding the microbiome datasets}"
+: "${PYOMNITS_CONDA_ENV:=pyomnits_v2}"
+# ------------------------------------------------------------------------------
 # Load conda module and activate environment
 module purge
 module load gcc/13.3.0
@@ -19,14 +24,9 @@ module load cuda/12.6.3
 module load nvhpc/24.5
 module load conda
 eval "$(conda shell.bash hook)"
-conda activate pyomnits_v2
-
+conda activate "$PYOMNITS_CONDA_ENV"
 # Set working directory
-cd /project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2
-
-
-mkdir -p /project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2/scripts/tPatchGNN/simplex_rerun_20260730/logs
-
+cd "$BENCHMARK_ROOT/PyOmniTS_v2"
 # Script parameters
 use_multi_gpu=0
 if [ $use_multi_gpu -eq 0 ]; then
@@ -36,7 +36,7 @@ else
 fi
 
 model_name="tPatchGNN"
-dataset_root_path=/project2/fsun_106/kw_893/Forecasting/Data/chrismas_et_al_2023/preprocessed
+dataset_root_path=$DATA_ROOT/chrismas_et_al_2023/preprocessed
 model_id=${model_name}_Chrismas_Genus_RelAbund_revin1
 dataset_name=Chrismas
 

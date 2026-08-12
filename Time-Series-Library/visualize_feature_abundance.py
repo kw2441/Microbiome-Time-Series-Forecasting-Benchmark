@@ -22,7 +22,7 @@ Usage:
 Example:
     python visualize_feature_abundance.py \
         storage/long_term_forecast_DLinear_EastSound_NaN_36_3.../iter0 \
-        --csv_path /project2/fsun_106/kw_893/Forecasting/Data/Metagenomics_Sci_Data/mts_preprocessed.csv
+        --csv_path $DATA_ROOT/Metagenomics_Sci_Data/mts_preprocessed.csv
 """
 
 import argparse
@@ -38,13 +38,22 @@ import matplotlib.lines as mlines
 import numpy as np
 import pandas as pd
 
+import os
+
+# Site paths come from the environment so the code is not tied to one cluster.
+#   BENCHMARK_ROOT -- directory containing Time-Series-Library/ and PyOmniTS_v2/
+#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+_BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
+_DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
+
 
 # ---------------------------------------------------------------------------
 # Dataset CSV map: data-flag prefix → (root_path, csv_file)
 # Mirrors DATASET_DIRS in scripts/microbiome/generate_scripts.py.
 # ---------------------------------------------------------------------------
 
-BASE_DATA = "/project2/fsun_106/kw_893/Forecasting/Data"
+BASE_DATA = "' + _DATA_ROOT + '/"
 
 DATASET_CSV_MAP = {
     "EastSound": (
@@ -117,7 +126,7 @@ DATASET_CSV_MAP = {
     ),
     # MC_Microbiome
     "MC_Microbiome": (
-        "/project2/fsun_106/kw_893/Forecasting/MC-prediction/results/data_reformatted",
+        "' + _BENCHMARK_ROOT + '/MC-prediction/results/data_reformatted",
         "mts_preprocessed.csv",
     ),
 }

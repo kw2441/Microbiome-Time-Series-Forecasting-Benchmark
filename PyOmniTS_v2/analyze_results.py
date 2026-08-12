@@ -15,6 +15,15 @@ sys.path.insert(0, str(Path(__file__).parent))
 from utils.metrics import metric as compute_metrics
 from utils.tools import simplex_project_np
 
+import os
+
+# Site paths come from the environment so the code is not tied to one cluster.
+#   BENCHMARK_ROOT -- directory containing Time-Series-Library/ and PyOmniTS_v2/
+#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+_BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
+_DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
+
 _EVAL_TAG_RE = re.compile(
     r'^(eval_loss\w+_softmax\d+_simplexproj\d+)_\d{4}_\d{4}_\d{4}$'
 )
@@ -1010,12 +1019,12 @@ def main():
     parser = argparse.ArgumentParser(description="Analyze forecasting results.")
     parser.add_argument(
         '--results-dir', type=str,
-        default='/project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2/storage/results',
+        default=_BENCHMARK_ROOT + '/PyOmniTS_v2/storage/results',
         help='Path to the top-level results directory.',
     )
     parser.add_argument(
         '--output-dir', type=str,
-        default='/project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2/analysis_results',
+        default=_BENCHMARK_ROOT + '/PyOmniTS_v2/analysis_results',
         help='Base output directory. A subdirectory matching the eval folder config tag '
              '(eval_loss{loss}_softmax{s}_simplexproj{p}) is created automatically.',
     )

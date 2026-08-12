@@ -21,7 +21,7 @@ The test script performs 7 validation steps:
 ### Submit as SBATCH Job (Recommended)
 
 ```bash
-cd /project2/fsun_106/kw_893/Forecasting/Time-Series-Library/scripts/microbiome/Limony_script
+cd $BENCHMARK_ROOT/Time-Series-Library/scripts/microbiome/Limony_script
 sbatch test_Autoformer_Kingdom_Limony_Masked_CLR.sh
 ```
 
@@ -66,10 +66,10 @@ Test Script for Autoformer Kingdom Limony Masked CLR
 ✓ Environment activated
 
 [2/7] Setting working directory...
-✓ Working directory: /project2/fsun_106/kw_893/Forecasting/Time-Series-Library
+✓ Working directory: $BENCHMARK_ROOT/Time-Series-Library
 
 [3/7] Verifying data file exists...
-✓ Data file found: /project2/fsun_106/kw_893/Forecasting/Data/limony/mts_preprocessed/Kingdom_table.csv
+✓ Data file found: $DATA_ROOT/limony/mts_preprocessed/Kingdom_table.csv
   File size: 131K
   Line count: 6981
   First few lines:
@@ -131,7 +131,7 @@ You can now run the full training script:
 ```
 **Solution**: Verify the dataset path exists:
 ```bash
-ls -la /project2/fsun_106/kw_893/Forecasting/Data/limony/mts_preprocessed/Kingdom_table.csv
+ls -la $DATA_ROOT/limony/mts_preprocessed/Kingdom_table.csv
 ```
 
 #### 2. Feature Count Mismatch
@@ -228,5 +228,5 @@ nano test_<NewModel>_<Dataset>_<Config>.sh
 ## Additional Resources
 
 - **Original Script**: `Autoformer_Kingdom_Limony_Masked_CLR.sh`
-- **Data Loader Documentation**: `/project2/fsun_106/kw_893/Forecasting/Time-Series-Library/data_provider/MICRO_LOADER_README.md`
+- **Data Loader Documentation**: `$BENCHMARK_ROOT/Time-Series-Library/data_provider/MICRO_LOADER_README.md`
 - **Model Documentation**: Check the Time-Series-Library documentation

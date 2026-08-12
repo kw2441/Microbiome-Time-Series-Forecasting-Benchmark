@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=TimeXer_Species_Limony_mrevin1
-#SBATCH --output=/project2/fsun_106/kw_893/Forecasting/Time-Series-Library/scripts/microbiome/Limony_script/logs/TimeXer_Species_Limony_mrevin1_%j.out
-#SBATCH --error=/project2/fsun_106/kw_893/Forecasting/Time-Series-Library/scripts/microbiome/Limony_script/logs/TimeXer_Species_Limony_mrevin1_%j.err
+#SBATCH --output=slurm-%x-%j.out
+#SBATCH --error=slurm-%x-%j.err
 #SBATCH --time=24:00:00
 #SBATCH --partition=gpu
 #SBATCH --nodes=1
@@ -9,8 +9,13 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=24G
 #SBATCH --gpus-per-task=a40:1
-#SBATCH --account=fsun_106
 
+# --- site configuration -------------------------------------------------------
+# Set these once per shell (see README). SBATCH_ACCOUNT is read by sbatch itself.
+: "${BENCHMARK_ROOT:?set BENCHMARK_ROOT to the directory containing Time-Series-Library/}"
+: "${DATA_ROOT:?set DATA_ROOT to the directory holding the microbiome datasets}"
+: "${TSLIB_CONDA_ENV:=tslib}"
+# ------------------------------------------------------------------------------
 # Load conda module and activate environment
 module purge
 module load gcc/13.3.0
@@ -18,18 +23,14 @@ module load cuda/12.6.3
 module load nvhpc/24.5
 module load conda
 eval "$(conda shell.bash hook)"
-conda activate tslib
+conda activate "$TSLIB_CONDA_ENV"
 export PYTHONNOUSERSITE=1
 
 # Set working directory
-cd /project2/fsun_106/kw_893/Forecasting/Time-Series-Library
-
-# Create logs directory if it doesn't exist
-mkdir -p /project2/fsun_106/kw_893/Forecasting/Time-Series-Library/scripts/microbiome/Limony_script/logs
-
+cd "$BENCHMARK_ROOT/Time-Series-Library"
 # Script parameters
 model_name=TimeXer
-dataset_root_path=/project2/fsun_106/kw_893/Forecasting/Data/limony/mts_preprocessed
+dataset_root_path=$DATA_ROOT/limony/mts_preprocessed
 dataset_file_name=Species_Tribe_table_standard.csv
 
 

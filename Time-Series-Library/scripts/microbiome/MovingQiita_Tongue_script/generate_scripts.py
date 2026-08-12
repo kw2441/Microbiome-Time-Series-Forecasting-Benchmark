@@ -3,10 +3,19 @@
 
 import os
 
+import os
+
+# Site paths come from the environment so the code is not tied to one cluster.
+#   BENCHMARK_ROOT -- directory containing Time-Series-Library/ and PyOmniTS_v2/
+#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+_BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
+_DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGS_DIR = os.path.join(SCRIPT_DIR, "logs")
-WORK_DIR = "/project2/fsun_106/kw_893/Forecasting/Time-Series-Library"
-DATA_ROOT = "/project2/fsun_106/kw_893/Forecasting/Data/moving_qiita/split_by_host_site_relative_abundance/padded"
+WORK_DIR = "' + _BENCHMARK_ROOT + '/Time-Series-Library"
+DATA_ROOT = "' + _DATA_ROOT + '/moving_qiita/split_by_host_site_relative_abundance/padded"
 
 # (short_name, csv_filename, NaN feature count)
 # Masked feature count = 2 * NaN feature count
@@ -44,7 +53,6 @@ SBATCH_HEADER = """#!/bin/bash
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=24GB
 #SBATCH --gpus-per-task=a40:1
-#SBATCH --account=fsun_106
 
 
 # Load conda module and activate environment

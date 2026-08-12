@@ -10,6 +10,15 @@ from collections import defaultdict
 from utils.simplex import simplex_project_np, simplex_project_observations
 import matplotlib.patches as mpatches
 
+import os
+
+# Site paths come from the environment so the code is not tied to one cluster.
+#   BENCHMARK_ROOT -- directory containing Time-Series-Library/ and PyOmniTS_v2/
+#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+_BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
+_DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
+
 # --- Model category and display name mappings ---
 MODEL_CATEGORIES = {
     'iTransformer': 'Transformer-based',
@@ -1262,18 +1271,18 @@ def main():
     )
     parser.add_argument(
         '--pyomnits-results-dir', type=str,
-        default='/project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2/storage/results',
+        default=_BENCHMARK_ROOT + '/PyOmniTS_v2/storage/results',
         help='Path to PyOmniTS_v2 results directory used for baseline computation. '
              'Set to empty string to skip.',
     )
     parser.add_argument(
         '--results-dir', type=str,
-        default='/project2/fsun_106/kw_893/Forecasting/Time-Series-Library/storage',
+        default=_BENCHMARK_ROOT + '/Time-Series-Library/storage',
         help='Path to the top-level storage directory containing experiment folders.',
     )
     parser.add_argument(
         '--output-dir', type=str,
-        default='/project2/fsun_106/kw_893/Forecasting/Time-Series-Library/analysis_results',
+        default=_BENCHMARK_ROOT + '/Time-Series-Library/analysis_results',
         help='Base output directory for figures and CSV summaries.',
     )
     parser.add_argument(

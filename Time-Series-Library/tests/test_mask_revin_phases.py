@@ -19,10 +19,19 @@ from collections import defaultdict
 
 import torch
 
+import os
+
+# Site paths come from the environment so the code is not tied to one cluster.
+#   BENCHMARK_ROOT -- directory containing Time-Series-Library/ and PyOmniTS_v2/
+#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+_BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
+_DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-CHRISMAS_ROOT = ('/project2/fsun_106/kw_893/Forecasting/Data/'
+CHRISMAS_ROOT = (_DATA_ROOT + '/'
                  'chrismas_et_al_2023/mts_preprocessed')
 STORAGE = os.path.join(
     os.environ.get('TMPDIR', '/tmp'), 'mask_revin_phase_check')

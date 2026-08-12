@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=mTAN_SPOT_Eukaryotic_RelAbund_revin1
-#SBATCH --output=/project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2/scripts/mTAN/logs/mTAN_SPOT_Eukaryotic_RelAbund_%j.out
-#SBATCH --error=/project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2/scripts/mTAN/logs/mTAN_SPOT_Eukaryotic_RelAbund_%j.err
+#SBATCH --output=slurm-%x-%j.out
+#SBATCH --error=slurm-%x-%j.err
 #SBATCH --time=12:00:00
 #SBATCH --partition=gpu
 #SBATCH --nodes=1
@@ -9,8 +9,13 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=24G
 #SBATCH --gpus-per-task=a40:1
-#SBATCH --account=fsun_106
 
+# --- site configuration -------------------------------------------------------
+# Set these once per shell (see README). SBATCH_ACCOUNT is read by sbatch itself.
+: "${BENCHMARK_ROOT:?set BENCHMARK_ROOT to the directory containing PyOmniTS_v2/}"
+: "${DATA_ROOT:?set DATA_ROOT to the directory holding the microbiome datasets}"
+: "${PYOMNITS_CONDA_ENV:=pyomnits_v2}"
+# ------------------------------------------------------------------------------
 # Load conda module and activate environment
 module purge
 module load gcc/13.3.0
@@ -18,12 +23,9 @@ module load cuda/12.6.3
 module load nvhpc/24.5
 module load conda
 eval "$(conda shell.bash hook)"
-conda activate pyomnits_v2
-
+conda activate "$PYOMNITS_CONDA_ENV"
 # Set working directory
-cd /project2/fsun_106/kw_893/Forecasting/PyOmniTS_v2
-
-
+cd "$BENCHMARK_ROOT/PyOmniTS_v2"
 # Script parameters
 use_multi_gpu=0
 if [ $use_multi_gpu -eq 0 ]; then
@@ -33,7 +35,7 @@ else
 fi
 
 model_name="mTAN"
-dataset_root_path=/project2/fsun_106/kw_893/Forecasting/Data/SPOT/split_datasets
+dataset_root_path=$DATA_ROOT/SPOT/split_datasets
 model_id=${model_name}_SPOT_Eukaryotic_RelAbund_revin1
 dataset_name=SPOT
 

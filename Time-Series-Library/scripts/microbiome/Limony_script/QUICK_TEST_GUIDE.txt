@@ -4,7 +4,7 @@ QUICK TEST GUIDE - Autoformer Kingdom Limony Masked CLR
 
 TO RUN THE TEST:
 ----------------
-cd /project2/fsun_106/kw_893/Forecasting/Time-Series-Library/scripts/microbiome/Limony_script
+cd $BENCHMARK_ROOT/Time-Series-Library/scripts/microbiome/Limony_script
 ./test_Autoformer_Kingdom_Limony_Masked_CLR.sh
 
 WHAT IT TESTS:
