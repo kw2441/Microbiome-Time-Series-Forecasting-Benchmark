@@ -50,8 +50,20 @@ is a legacy spelling of `_revin1` and is still accepted on read.
 
 ## Reproducing
 
-Datasets are not distributed here (see below). With the data in place, each arm is
-driven by SLURM scripts:
+Datasets are not distributed here (see below). Nothing in this repository is tied to
+a particular cluster — point it at your site with four environment variables:
+
+```bash
+export BENCHMARK_ROOT=/path/to/Microbiome-Time-Series-Forecasting-Benchmark
+export DATA_ROOT=/path/to/microbiome-datasets
+export SBATCH_ACCOUNT=your_slurm_account     # read by sbatch itself
+export TSLIB_CONDA_ENV=tslib                 # optional, this is the default
+export PYOMNITS_CONDA_ENV=pyomnits_v2        # optional, this is the default
+```
+
+Each script checks these and fails with an actionable message if one is missing,
+rather than running against a wrong path. SLURM logs are written as
+`slurm-<jobname>-<jobid>.out` in the directory you submit from.
 
 ```bash
 # regular-grid arm
@@ -65,7 +77,13 @@ The `_mrevin1` script matrix is generated from the `_revin1` scripts by
 `Time-Series-Library/scripts/microbiome/make_mrevin_scripts.py` (supports `--dry-run`),
 so the two arms provably share every hyperparameter, sweep and resource request.
 
-Aggregate and plot with `analyze_results.py` in either arm.
+Aggregate and plot with `analyze_results.py` in either arm. The test suites under
+`Time-Series-Library/tests/` run without SLURM and skip cleanly if `DATA_ROOT` is
+unset:
+
+```bash
+python Time-Series-Library/tests/test_fill_invariance.py
+```
 
 ## Attribution
 
