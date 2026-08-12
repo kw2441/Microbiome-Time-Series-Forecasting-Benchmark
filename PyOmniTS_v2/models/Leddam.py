@@ -5,7 +5,7 @@ from einops import *
 from torch import Tensor
 
 from layers.Leddam.Leddam import Leddam
-from layers.RevIN.RevIN import RevIN
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -20,8 +20,10 @@ class Model(nn.Module):
         super(Model, self).__init__()
         self.configs = configs
         self.pred_len = configs.pred_len_max_irr or configs.pred_len
-        self.revin = True if configs.task_name != "classification" else False
-        self.revin_layer = RevIN(num_features=configs.enc_in)
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
         self.leddam = Leddam(configs.enc_in, configs.seq_len_max_irr or configs.seq_len, configs.d_model,
                              configs.dropout, "sincos", kernel_size=25, n_layers=configs.n_layers)
 
@@ -60,23 +62,28 @@ class Model(nn.Module):
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
         # END adaptor
 
-        if self.revin:
-            x = self.revin_layer(x, "norm")
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
         res, main = self.leddam(x)
 
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast", "imputation"]:
             main_out = self.Linear_main(main.permute(0, 2, 1)).permute(0, 2, 1)
             res_out = self.Linear_res(res.permute(0, 2, 1)).permute(0, 2, 1)
             pred = main_out+res_out
-            if self.revin:
-                pred = self.revin_layer(pred, "denorm")
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                pred = self.norm_layer(pred, "denorm")
+            _ret = {
                 "pred": pred[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:],
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             output = self.decoder_classification(rearrange(main + res, "B D ENC_IN -> B (ENC_IN D)"))
             return {

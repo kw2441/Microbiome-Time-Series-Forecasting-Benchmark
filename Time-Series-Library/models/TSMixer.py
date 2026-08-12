@@ -1,4 +1,5 @@
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class ResBlock(nn.Module):
@@ -38,12 +39,10 @@ class Model(nn.Module):
         self.projection = nn.Linear(configs.seq_len, configs.pred_len)
 
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
-
         # x: [B, L, D]
         for i in range(self.layer):
             x_enc = self.model[i](x_enc)
         enc_out = self.projection(x_enc.transpose(1, 2)).transpose(1, 2)
-
         return enc_out
 
     def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):

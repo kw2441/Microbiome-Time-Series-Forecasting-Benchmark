@@ -12,6 +12,7 @@ from einops import (
 from torch import Tensor
 
 from layers.Formers.Embed import DataEmbedding
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -41,6 +42,10 @@ class Model(nn.Module):
 
         self.layers = nn.ModuleList([ResidualBlock(configs, self.d_inner, self.dt_rank) for _ in range(configs.e_layers)])
         self.norm = RMSNorm(configs.d_model)
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
         if configs.task_name in ['long_term_forecast', 'short_term_forecast', "imputation"]:
             self.out_layer = nn.Linear(configs.d_model, configs.c_out, bias=False)
@@ -78,12 +83,10 @@ class Model(nn.Module):
         x_mark_enc = x_mark
         # END adaptor
 
-        if self.configs.task_name in ["long_term_forecast", "short_term_forecast", "imputation"]:
-            mean_enc = x_enc.mean(1, keepdim=True).detach()
-            x_enc = x_enc - mean_enc
-            std_enc = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5).detach()
-            x_enc = x_enc / std_enc
-
+        if self.use_norm:
+            x_enc = self.norm_layer(x_enc, "norm", None)
+        if self.use_divmean:
+            x_enc = self.divmean_layer(x_enc, "norm", None)
         x_enc = self.embedding(x_enc, x_mark_enc)
         for layer in self.layers:
             x_enc = layer(x_enc)
@@ -92,14 +95,18 @@ class Model(nn.Module):
 
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast", "imputation"]:
             x_out = self.out_layer(x_enc)
-            x_out = x_out * std_enc + mean_enc
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                x_out = self.norm_layer(x_out, "denorm")
+            _ret = {
                 "pred": x_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             return {
                 "pred_class": self.decoder_classification(x_enc.mean(1)),

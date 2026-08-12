@@ -13,6 +13,7 @@ from torch import Tensor
 from torch.autograd import Variable
 from torch.nn.parameter import Parameter
 
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -59,6 +60,8 @@ class Model(nn.Module):
         )
         self.output_projection = nn.Linear(rnn_hidden_size, n_features)
         self.decoder_classification = nn.Linear(rnn_hidden_size, configs.n_classes)
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def convert_to_delta(self, x_mark: torch.Tensor) -> torch.Tensor:
         # Ensure x_mark is of shape [batch_size, n_steps, n_features]
@@ -149,6 +152,9 @@ class Model(nn.Module):
                 logger.warning(f"y_class is missing for the model input. This is only reasonable when the model is testing flops!")
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
 
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
+
         x_mark = repeat(x_mark[:, :, 0], "b l -> b l f", f=x.shape[-1])
         y_mark = repeat(y_mark[:, :, 0], "b l -> b l f", f=x.shape[-1])
         if self.configs.task_name in ["short_term_forecast", "long_term_forecast"]:
@@ -180,11 +186,14 @@ class Model(nn.Module):
             imputed_data = missing_mask * X + (1 - missing_mask) * reconstruction
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            _ret = {
                 "pred": imputed_data[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             # lengths = self.compute_lengths(x_mark[:, :, 0]).unsqueeze(1) # (BATCH_SIZE, 1)
             # mask = torch.arange(SEQ_LEN)[None, :].to(x.device) >= (lengths[:, None])

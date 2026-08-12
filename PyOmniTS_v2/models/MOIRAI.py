@@ -15,6 +15,7 @@ from layers.uni2ts.distribution import (
 )
 from layers.uni2ts.loss.packed import PackedNLLLoss
 from layers.uni2ts.model.moirai.module import MoiraiModule
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -68,6 +69,11 @@ class Model(nn.Module):
             logger.exception(f"Actual patch_len {self.patch_len} is longer than MOIRAI's pretrained max patch length {self.patch_len_padded}. Please specify a smaller --patch_len, or consider retraining MOIRAI with bigger patch size.", stack_info=True)
             exit(1)
 
+        self.use_norm = bool(configs.use_norm)
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
+
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast"]:
             assert (self.seq_len + self.pred_len) % self.patch_len == 0, f"{self.seq_len+self.pred_len=} should be divisible by {self.patch_len=}"
             self.n_patch_all: int = math.ceil(configs.seq_len / configs.patch_len) + math.ceil(configs.pred_len / configs.patch_len) # pad pred_len to times of patch_len
@@ -107,6 +113,11 @@ class Model(nn.Module):
 
         # END adaptor
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
+
         output, target, prediction_mask, loss = self.forward_all_variate(
             x=x,
             x_mark=x_mark,
@@ -118,38 +129,62 @@ class Model(nn.Module):
         )
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast"]:
             if exp_stage == "train":
-                return {
-                    "pred": self.revert_rearrange_and_pad_multivariate_tensor(tensor=output.mean, batch_size=BATCH_SIZE),
+                dec_out = self.revert_rearrange_and_pad_multivariate_tensor(tensor=output.mean, batch_size=BATCH_SIZE)
+                if self.use_norm:
+                    dec_out = self.norm_layer(dec_out, "denorm")
+                _ret = {
+                    "pred": dec_out,
                     "true": torch.cat([x, y], dim=1),
                     "mask": torch.cat([x_mask, y_mask], dim=1),
                     "loss": loss
                 }
+                if self.use_divmean:
+                    _ret["pred"] = _ret["pred"] * self.divmean_layer.mean
+                return _ret
             else:
                 f_dim = -1 if self.configs.features == 'MS' else 0
                 PRED_LEN = y.shape[1]
-                return {
-                    "pred": self.revert_rearrange_and_pad_multivariate_tensor(tensor=output.mean, batch_size=BATCH_SIZE)[:, -PRED_LEN:, f_dim:],
+                dec_out = self.revert_rearrange_and_pad_multivariate_tensor(tensor=output.mean, batch_size=BATCH_SIZE)
+                if self.use_norm:
+                    dec_out = self.norm_layer(dec_out, "denorm")
+                _ret = {
+                    "pred": dec_out[:, -PRED_LEN:, f_dim:],
                     "true": y,
                     "mask": y_mask,
                     "loss": loss
                 }
+                if self.use_divmean:
+                    _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+                return _ret
         elif self.configs.task_name == "imputation":
             if exp_stage == "train":
-                return {
-                    "pred": self.revert_rearrange_and_pad_multivariate_tensor(tensor=output.mean, batch_size=BATCH_SIZE),
+                dec_out = self.revert_rearrange_and_pad_multivariate_tensor(tensor=output.mean, batch_size=BATCH_SIZE)
+                if self.use_norm:
+                    dec_out = self.norm_layer(dec_out, "denorm")
+                _ret = {
+                    "pred": dec_out,
                     "true": x + y,
                     "mask": x_mask + y_mask,
                     "loss": loss
                 }
+                if self.use_divmean:
+                    _ret["pred"] = _ret["pred"] * self.divmean_layer.mean
+                return _ret
             else:
                 f_dim = -1 if self.configs.features == 'MS' else 0
                 PRED_LEN = y.shape[1]
-                return {
-                    "pred": self.revert_rearrange_and_pad_multivariate_tensor(tensor=output.mean, batch_size=BATCH_SIZE)[:, -PRED_LEN:, f_dim:],
+                dec_out = self.revert_rearrange_and_pad_multivariate_tensor(tensor=output.mean, batch_size=BATCH_SIZE)
+                if self.use_norm:
+                    dec_out = self.norm_layer(dec_out, "denorm")
+                _ret = {
+                    "pred": dec_out[:, -PRED_LEN:, f_dim:],
                     "true": y,
                     "mask": y_mask,
                     "loss": loss
                 }
+                if self.use_divmean:
+                    _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+                return _ret
         else:
             raise NotImplementedError()
 

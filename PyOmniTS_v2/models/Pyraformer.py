@@ -5,6 +5,7 @@ from einops import *
 from torch import Tensor
 
 from layers.Pyraformer.Pyraformer_EncDec import Encoder
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -46,6 +47,10 @@ class Model(nn.Module):
                 (len(window_size)+1)*self.d_model * self.seq_len, configs.n_classes)
         else:
             raise NotImplementedError()
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def long_forecast(self, x_enc, x_mark_enc):
         enc_out = self.encoder(x_enc, x_mark_enc)[:, -1, :]
@@ -121,6 +126,11 @@ class Model(nn.Module):
         x_mark[x_mark == 1] = 0.9999 # cannot process value == 1 in mark
         # END adaptor
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
+
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast", "imputation"]:
             if self.configs.task_name == 'long_term_forecast':
                 dec_out = self.long_forecast(x, x_mark)
@@ -130,11 +140,16 @@ class Model(nn.Module):
                 dec_out = self.imputation(x, x_mark)
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                dec_out = self.norm_layer(dec_out, "denorm")
+            _ret = {
                 "pred": dec_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             output = self.classification(x, x_mark)
             return {

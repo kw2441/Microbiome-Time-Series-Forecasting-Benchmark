@@ -8,6 +8,7 @@ from torch import Tensor
 from layers.Formers.Embed import DataEmbedding_inverted
 from layers.Formers.SelfAttention_Family import AttentionLayer, FullAttention
 from layers.Formers.Transformer_EncDec import Encoder, EncoderLayer
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -55,6 +56,10 @@ class Model(nn.Module):
             self.act = F.gelu
             self.dropout = nn.Dropout(configs.dropout)
             self.projection = nn.Linear(configs.d_model * configs.enc_in, configs.n_classes)
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
     
     def forward(
         self, 
@@ -84,24 +89,38 @@ class Model(nn.Module):
         x_mark[x_mark == 1] = 0.9999 # cannot process value == 1 in mark
         # END adaptor
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast"]:
             dec_out = self.forecast(x, x_mark)
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                dec_out = self.norm_layer(dec_out, "denorm")
+            _ret = {
                 "pred": dec_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.task_name == "imputation":
             dec_out = self.imputation(x, x_mark)
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                dec_out = self.norm_layer(dec_out, "denorm")
+            _ret = {
                 "pred": dec_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.task_name == "classification":
             return {
                 "pred_class": self.classification(x),
@@ -111,12 +130,6 @@ class Model(nn.Module):
             raise NotImplementedError 
 
     def forecast(self, x_enc, x_mark_enc):
-        # Normalization from Non-stationary Transformer
-        means = x_enc.mean(1, keepdim=True).detach()
-        x_enc = x_enc - means
-        stdev = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5)
-        x_enc /= stdev
-
         _, _, N = x_enc.shape
 
         # Embedding
@@ -124,24 +137,13 @@ class Model(nn.Module):
         enc_out, attns = self.encoder(enc_out, attn_mask=None)
 
         dec_out = self.projection(enc_out).permute(0, 2, 1)[:, :, :N]
-        # De-Normalization from Non-stationary Transformer
-        dec_out = dec_out * (stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
-        dec_out = dec_out + (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
         return dec_out
 
     def imputation(self, x_enc, x_mark_enc):
         '''
         WARNING: codes have been modified. nan_to_num is used to prevent nan values
         '''
-        # Normalization from Non-stationary Transformer
-        means = x_enc.mean(1, keepdim=True).detach()
-        means = torch.nan_to_num(means)
-        x_enc = x_enc - means
-        stdev = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5)
-        stdev = torch.nan_to_num(stdev)
-        x_enc /= stdev
         x_enc = torch.nan_to_num(x_enc)
-
         _, L, N = x_enc.shape
 
         # Embedding
@@ -149,18 +151,9 @@ class Model(nn.Module):
         enc_out, attns = self.encoder(enc_out, attn_mask=None)
 
         dec_out = self.projection(enc_out).permute(0, 2, 1)[:, :, :N]
-        # De-Normalization from Non-stationary Transformer
-        dec_out = dec_out * (stdev[:, 0, :].unsqueeze(1).repeat(1, L, 1))
-        dec_out = dec_out + (means[:, 0, :].unsqueeze(1).repeat(1, L, 1))
         return dec_out
 
     def anomaly_detection(self, x_enc):
-        # Normalization from Non-stationary Transformer
-        means = x_enc.mean(1, keepdim=True).detach()
-        x_enc = x_enc - means
-        stdev = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5)
-        x_enc /= stdev
-
         _, L, N = x_enc.shape
 
         # Embedding
@@ -168,9 +161,6 @@ class Model(nn.Module):
         enc_out, attns = self.encoder(enc_out, attn_mask=None)
 
         dec_out = self.projection(enc_out).permute(0, 2, 1)[:, :, :N]
-        # De-Normalization from Non-stationary Transformer
-        dec_out = dec_out * (stdev[:, 0, :].unsqueeze(1).repeat(1, L, 1))
-        dec_out = dec_out + (means[:, 0, :].unsqueeze(1).repeat(1, L, 1))
         return dec_out
 
     def classification(self, x_enc):

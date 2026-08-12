@@ -40,7 +40,7 @@ class EarlyStopping:
         if self.best_score is None:
             self.best_score = score
             self.save_checkpoint(val_loss, model, path)
-        elif score <= self.best_score + self.delta:
+        elif score < self.best_score + self.delta:
             self.counter += 1
             logger.debug(f'EarlyStopping counter: {self.counter} out of {self.patience}')
             if self.counter >= self.patience:
@@ -502,3 +502,107 @@ def verify_checksum(
     except Exception as e:
         logger.error(f"Error calculating checksum: {e}")
         return False
+
+
+def simplex_project_dense(pred: torch.Tensor) -> torch.Tensor:
+    """Simplex projection for models whose predictions are already in the
+    standard (..., C) layout where the last axis is the channel/feature axis
+    (e.g. mTAN's pred_x of shape (BATCH_SIZE * k_iwae, L, C)).
+
+    Clamps negatives to 0 and L1-normalises over the feature axis, so each
+    timestep's channels sum to 1. Mirrors Exp_Main._simplex_project_outputs but
+    is callable from inside a model, e.g. to constrain predictions before a
+    model-internal training loss.
+    """
+    pred = pred.clamp(min=0)
+    row_sums = pred.sum(dim=-1, keepdim=True)
+    num_features = pred.shape[-1]
+    # All-non-positive timesteps carry no composition; assign the uniform
+    # composition (1/C) instead of the degenerate all-zero vector.
+    uniform = pred.new_full(pred.shape, 1.0 / num_features)
+    normalized = pred / row_sums.clamp(min=1e-12)
+    return torch.where(row_sums > 0, normalized, uniform)
+
+
+def simplex_project_np(pred, clip_negative: bool = True):
+    """Numpy counterpart of :func:`simplex_project_dense`, for the offline
+    baseline/ARMA/analysis scripts that never build a torch graph.
+
+    Same degenerate-row contract: an all-non-positive row becomes the uniform
+    composition (1/C) rather than an all-zero row that sums to 0. The zero row
+    would score BrayCurtis = 1.0 (its denominator drops from 2 to 1) while
+    contributing only 1/C to MAE, breaking BrayCurtis == (C/2) * MAE.
+    """
+    out = np.asarray(pred, dtype=float)
+    if clip_negative:
+        out = np.clip(out, 0.0, None)
+    num_features = out.shape[-1]
+    row_sums = out.sum(axis=-1, keepdims=True)
+    normalized = out / np.where(row_sums > 0, row_sums, 1.0)
+    return np.where(row_sums > 0, normalized, 1.0 / num_features)
+
+
+def simplex_project_observations_np(data):
+    """Project observation rows onto the simplex; degenerate rows become NaN.
+
+    The data-side counterpart of :func:`simplex_project_np`. An all-zero
+    observation carries no composition, so it is marked missing (NaN) and
+    dropped from the scored set rather than counted as a valid row summing to 0.
+    """
+    out = np.array(data, dtype=float, copy=True)
+    valid = ~np.isnan(out).any(axis=1)
+    valid_rows = np.clip(out[valid], 0.0, None)
+    row_sums = valid_rows.sum(axis=1, keepdims=True)
+    normalized = valid_rows / np.where(row_sums == 0, 1.0, row_sums)
+    out[valid] = np.where(row_sums == 0, np.nan, normalized)
+    return out
+
+
+def simplex_project_flattened(
+    pred: torch.Tensor,
+    time_indices: torch.Tensor,
+    valid_mask: torch.Tensor,
+    num_timesteps: Optional[int] = None,
+) -> torch.Tensor:
+    """Per-timestep simplex projection for graph/scatter models (e.g. GraFITi,
+    HyperIMTS) whose predictions are a flattened (BATCH_SIZE, N_OBSERVATIONS_MAX)
+    list of scattered (timestep, channel) observations during train/val.
+
+    A plain L1-normalise over the last axis would normalise across *all*
+    observations in the sample jointly, which is wrong. Instead we clamp
+    negatives to 0 and L1-normalise within each (sample, timestep) group, so the
+    channels predicted at every timestep sum to 1 — the true probability simplex.
+
+    Args:
+        pred: (BATCH_SIZE, N_OBSERVATIONS_MAX) raw predicted values.
+        time_indices: (BATCH_SIZE, N_OBSERVATIONS_MAX) integer timestep index of
+            each flattened observation (channels of one timestep share an index).
+        valid_mask: (BATCH_SIZE, N_OBSERVATIONS_MAX) 1 for observations that
+            participate in the loss (target points), 0 for padding/context. Used
+            to keep padding out of the per-timestep denominators.
+        num_timesteps: optional upper bound on the number of distinct timesteps;
+            inferred from time_indices when omitted.
+
+    Returns:
+        Tensor of the same shape as ``pred`` with each target timestep's channels
+        clamped to >=0 and summing to 1. Non-target entries are returned as 0.
+    """
+    time_indices = time_indices.to(torch.int64)
+    valid_mask = valid_mask.to(pred.dtype)
+    pred = pred.clamp(min=0) * valid_mask
+    BATCH_SIZE, _ = pred.shape
+    T = num_timesteps if num_timesteps is not None else int(time_indices.max().item()) + 1
+    # segment sum of clamped predictions over timesteps, per sample
+    sums = pred.new_zeros(BATCH_SIZE, T).scatter_add_(1, time_indices, pred)
+    # number of target channels in each (sample, timestep) group
+    counts = pred.new_zeros(BATCH_SIZE, T).scatter_add_(1, time_indices, valid_mask)
+    denom = sums.gather(1, time_indices)
+    count_per_obs = counts.gather(1, time_indices)
+    # A timestep whose target channels are all non-positive carries no usable
+    # composition; assign it the uniform composition (1/C_t over its target
+    # channels) instead of the degenerate all-zero vector. Padding entries
+    # (valid_mask == 0) stay 0.
+    empty = denom <= 0
+    uniform = valid_mask / count_per_obs.clamp(min=1e-12)
+    normalized = pred / denom.clamp(min=1e-12)
+    return torch.where(empty, uniform, normalized)

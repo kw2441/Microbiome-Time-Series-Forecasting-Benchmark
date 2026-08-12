@@ -212,7 +212,7 @@ class Model(nn.Module):
 
         self.normalize_layers = torch.nn.ModuleList(
             [
-                Normalize(self.configs.enc_in, affine=True, non_norm=True if configs.use_norm == 0 else False)
+                Normalize(self.configs.enc_in, affine=True, non_norm=True if configs.revin == 0 else False)
                 for i in range(configs.down_sampling_layers + 1)
             ]
         )
@@ -334,10 +334,17 @@ class Model(nn.Module):
         x_mark_list = []
         if x_mark_enc is not None:
             for i, x, x_mark in zip(range(len(x_enc)), x_enc, x_mark_enc):
+                # Ensure x is at least 3D, add channel dimension if needed
+                if x.dim() == 2:
+                    x = x.unsqueeze(-1)  # B, T -> B, T, 1
                 B, T, N = x.size()
                 x = self.normalize_layers[i](x, 'norm')
                 if self.channel_independence:
-                    x = x.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)
+                    # After normalization, x might have changed shape
+                    # Re-extract dimensions to ensure correctness
+                    B_norm, T_norm, N_norm = x.size()
+                    x_perm = x.permute(0, 2, 1).contiguous()  # Now shape is [B_norm, N_norm, T_norm]
+                    x = x_perm.reshape(B_norm * N_norm, T_norm, 1)
                     x_list.append(x)
                     x_mark = x_mark.repeat(N, 1, 1)
                     x_mark_list.append(x_mark)
@@ -346,10 +353,17 @@ class Model(nn.Module):
                     x_mark_list.append(x_mark)
         else:
             for i, x in zip(range(len(x_enc)), x_enc, ):
+                # Ensure x is at least 3D, add channel dimension if needed
+                if x.dim() == 2:
+                    x = x.unsqueeze(-1)  # B, T -> B, T, 1
                 B, T, N = x.size()
                 x = self.normalize_layers[i](x, 'norm')
                 if self.channel_independence:
-                    x = x.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)
+                    # After normalization, x might have changed shape
+                    # Re-extract dimensions to ensure correctness
+                    B_norm, T_norm, N_norm = x.size()
+                    x_perm = x.permute(0, 2, 1).contiguous()  # Now shape is [B_norm, N_norm, T_norm]
+                    x = x_perm.reshape(B_norm * N_norm, T_norm, 1)
                 x_list.append(x)
 
         # embedding
@@ -428,6 +442,9 @@ class Model(nn.Module):
         x_list = []
 
         for i, x in zip(range(len(x_enc)), x_enc, ):
+            # Ensure x is at least 3D, add channel dimension if needed
+            if x.dim() == 2:
+                x = x.unsqueeze(-1)  # B, T -> B, T, 1
             B, T, N = x.size()
             x = self.normalize_layers[i](x, 'norm')
             if self.channel_independence:
@@ -467,6 +484,9 @@ class Model(nn.Module):
         x_mark_list = []
         if x_mark_enc is not None:
             for i, x, x_mark in zip(range(len(x_enc)), x_enc, x_mark_enc):
+                # Ensure x is at least 3D, add channel dimension if needed
+                if x.dim() == 2:
+                    x = x.unsqueeze(-1)  # B, T -> B, T, 1
                 B, T, N = x.size()
                 if self.channel_independence:
                     x = x.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)
@@ -475,6 +495,9 @@ class Model(nn.Module):
                 x_mark_list.append(x_mark)
         else:
             for i, x in zip(range(len(x_enc)), x_enc, ):
+                # Ensure x is at least 3D, add channel dimension if needed
+                if x.dim() == 2:
+                    x = x.unsqueeze(-1)  # B, T -> B, T, 1
                 B, T, N = x.size()
                 if self.channel_independence:
                     x = x.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)

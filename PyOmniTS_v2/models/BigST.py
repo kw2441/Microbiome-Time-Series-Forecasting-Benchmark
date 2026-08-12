@@ -7,6 +7,7 @@ import torch.nn as nn
 from einops import *
 from torch import Tensor
 
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -84,6 +85,10 @@ class Model(nn.Module):
                 self.decoder_classification = nn.Linear(configs.enc_in * configs.d_model*4*2, configs.n_classes)
             else:
                 raise NotImplementedError()
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def forward(
         self, 
@@ -111,6 +116,10 @@ class Model(nn.Module):
                 logger.warning(f"y_class is missing for the model input. This is only reasonable when the model is testing flops!")
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
         x_mark[x_mark == 1] = 0.9999 # cannot process value == 1 in mark
 
         # concat x and x_mark along the 4th dimension
@@ -184,16 +193,21 @@ class Model(nn.Module):
             else:
                 x = self.regression_layer(x) # (B, N, T)
                 x = x.squeeze(-1)
-            
+
             if self.use_spatial:
                 s_loss = spatial_loss(node_vec1_prime, node_vec2_prime, self.supports, self.edge_indices)
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                x = self.norm_layer(x, "denorm")
+            _ret = {
                 "pred": x[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             output = self.decoder_classification(rearrange(x, "B D ENC_IN 1 -> B (ENC_IN D 1)"))
             return {

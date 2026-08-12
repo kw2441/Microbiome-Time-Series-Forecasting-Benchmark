@@ -10,8 +10,10 @@ from layers.mTAN.models import (
     dec_mtan_rnn,
     enc_mtan_rnn,
 )
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
+from utils.tools import simplex_project_dense
 
 
 class Model(nn.Module):
@@ -59,6 +61,9 @@ class Model(nn.Module):
         else:
             raise NotImplementedError()
 
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
+
     def forward(
         self,
         x: Tensor,
@@ -101,6 +106,8 @@ class Model(nn.Module):
             raise NotImplementedError()
         # END adaptor
 
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
 
         out = self.enc(torch.cat((x, x_mask), 2), subsampled_tp)
         qz0_mean = out[:, :, :self.latent_dim]
@@ -119,6 +126,11 @@ class Model(nn.Module):
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
             if exp_stage in ["train", "val"]:
+                # mTAN computes its loss internally, so the pipeline's simplex
+                # projection in Exp_Main never sees this pred. Project here over
+                # the feature axis (pred_x is (B*k_iwae, L, C)) so the simplex
+                # constraint actually shapes training.
+                pred_x = simplex_project_dense(pred_x)
                 # we have to expand the batch_size dimension to batch_size * k_iwae when training. true and mask should also be expanded to align with the common api's shape
                 loss = self.reconstruction_loss_fn(
                     pred=pred_x,
@@ -131,11 +143,15 @@ class Model(nn.Module):
                     "loss": loss
                 }
             else:
-                return {
-                    "pred": pred_x.view(self.k_iwae, batch_len, pred_x.shape[1], pred_x.shape[2]).mean(0)[:, -PRED_LEN:, f_dim:],
+                pred_out = pred_x.view(self.k_iwae, batch_len, pred_x.shape[1], pred_x.shape[2]).mean(0)
+                _ret = {
+                    "pred": pred_out[:, -PRED_LEN:, f_dim:],
                     "true": y[:, :, f_dim:],
                     "mask": y_mask[:, :, f_dim:],
                 }
+                if self.use_divmean:
+                    _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+                return _ret
         elif self.configs.task_name == "classification":
             pred_y = self.classifier(z0)
             if exp_stage in ["train", "val"]:

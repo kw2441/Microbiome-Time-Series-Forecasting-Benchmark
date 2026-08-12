@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from einops import repeat
 from torch import Tensor
 
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.globals import logger
 from utils.ExpConfigs import ExpConfigs
 
@@ -24,6 +25,8 @@ class Model(nn.Module):
         self.task_name = configs.task_name
 
         self.model = IMTS_SubModel(configs)
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def forward(
         self,
@@ -63,15 +66,20 @@ class Model(nn.Module):
             y_mask = torch.ones_like(y, device=y.device, dtype=y.dtype)
         # END adaptor
 
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
         predictions = self.model(x, x_mark, x_mask, y_mark)
 
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast"]:
             f_dim = -1 if self.configs.features == "MS" else 0
-            return {
+            _ret = {
                 "pred": predictions[:, :, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:],
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError
 

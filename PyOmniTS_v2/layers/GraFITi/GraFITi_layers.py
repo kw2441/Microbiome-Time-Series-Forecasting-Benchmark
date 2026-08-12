@@ -190,6 +190,8 @@ class Encoder(nn.Module):
                 "output": output,
                 "target_U_": target_value_flattened,
                 "target_mask_": target_mask_flattened,
+                "time_indices_": time_indices_flattened,
+                "channel_indices_": channel_indices_flattened,
                 "channel_embedding": channel_embedding
             }
         elif self.task_name == "classification":

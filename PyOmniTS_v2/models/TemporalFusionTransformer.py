@@ -9,6 +9,7 @@ from einops import *
 from torch import Tensor
 
 from layers.Formers.Embed import DataEmbedding, TemporalEmbedding
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -60,14 +61,12 @@ class Model(nn.Module):
         self.history_vsn = VariableSelectionNetwork(configs.d_model, self.observed_len + self.known_len)
         self.future_vsn = VariableSelectionNetwork(configs.d_model, self.known_len)
         self.temporal_fusion_decoder = TemporalFusionDecoder(configs)
+        self.use_norm = bool(configs.use_norm)
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
-        # Normalization from Non-stationary Transformer
-        means = x_enc.mean(1, keepdim=True).detach()
-        x_enc = x_enc - means
-        stdev = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5)
-        x_enc /= stdev
-
         # Data embedding
         # static_input: [B,C,d], observed_input:[B,T,C,d], known_input: [B,T,C,d]
         static_input, observed_input, known_input = self.embedding(x_enc, x_mark_enc, x_dec, x_mark_dec)
@@ -85,10 +84,6 @@ class Model(nn.Module):
         # TFT main procedure after variable selection
         # history_input: [B,T,d], future_input: [B,T,d]
         dec_out = self.temporal_fusion_decoder(history_input, future_input, c_c, c_h, c_e)
-
-        # De-Normalization from Non-stationary Transformer
-        dec_out = dec_out * (stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
-        dec_out = dec_out + (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
         return dec_out
 
     def forward(
@@ -118,19 +113,28 @@ class Model(nn.Module):
         x_mark[x_mark == 1] = 0.9999 # cannot process value == 1 in mark
         y_mark[y_mark == 1] = 0.9999
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
         x_dec = torch.cat([x[:, -self.configs.label_len:, :], torch.zeros_like(y).float()], dim=1).float().to(x.device)
         x_mark_dec = torch.cat([x_mark[:, -self.configs.label_len:, :], y_mark], dim=1).float().to(x_mark.device)
         # END adaptor
 
         dec_out = self.forecast(x, x_mark, x_dec, x_mark_dec)  # [B,pred_len,C]
+        if self.use_norm:
+            dec_out = self.norm_layer(dec_out, "denorm")
         dec_out = torch.cat([torch.zeros_like(x), dec_out], dim=1)
 
         f_dim = -1 if self.configs.features == 'MS' else 0
-        return {
+        _ret = {
             "pred": dec_out[:, -self.pred_len:, f_dim:],
             "true": y[:, -self.pred_len:, f_dim:],
             "mask": y_mask[:, -self.pred_len:, f_dim:]
         }
+        if self.use_divmean:
+            _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+        return _ret
 
 class TFTTemporalEmbedding(TemporalEmbedding):
     def __init__(self, d_model, embed_type='fixed', freq='h'):

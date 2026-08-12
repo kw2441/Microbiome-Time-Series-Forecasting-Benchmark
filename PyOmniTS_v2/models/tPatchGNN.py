@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from einops import repeat
 from torch import Tensor
 
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -107,6 +108,9 @@ class Model(nn.Module):
         elif(self.outlayer == "CNN"):
             self.temporal_agg = nn.Sequential(
                 nn.Conv1d(d_model, enc_dim, kernel_size=self.n_patch))
+
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
         ### Decoder ###
         if configs.task_name in ["short_term_forecast", "long_term_forecast", "imputation"]:
@@ -246,6 +250,8 @@ class Model(nn.Module):
         if SEQ_LEN % self.n_patch != 0:
             logger.exception(f"Error in tPatchGNN forward(): seq_len must be divisible by number of patches {self.n_patch}. Try changing --patch_len", stack_info=True)
             exit(1)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
         x = x.reshape(BATCH_SIZE, self.n_patch, SEQ_LEN // self.n_patch, -1)
         x_mark = x_mark.reshape(BATCH_SIZE, self.n_patch, SEQ_LEN // self.n_patch, -1)
         x_mask = x_mask.reshape(BATCH_SIZE, self.n_patch, SEQ_LEN // self.n_patch, -1)
@@ -276,13 +282,16 @@ class Model(nn.Module):
             h = torch.cat([h, te_pred], dim=-1) # (B, enc_in, PRED_LEN, hid_dim+te_dim)
 
             # (B, enc_in, PRED_LEN, hid_dim+te_dim) -> (B, enc_in, PRED_LEN, 1) -> (B, PRED_LEN, enc_in)
-            outputs = self.decoder(h).squeeze(dim=-1).permute(0, 2, 1) 
+            outputs = self.decoder(h).squeeze(dim=-1).permute(0, 2, 1)
             f_dim = -1 if self.configs.features == 'MS' else 0
-            return {
+            _ret = {
                 "pred": outputs[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             return {
                 "pred_class": self.decoder_classification(h.view(BATCH_SIZE, -1)),

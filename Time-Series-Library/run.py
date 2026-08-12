@@ -1,5 +1,6 @@
 import argparse
 import os
+import datetime
 import torch
 import torch.backends
 from exp.exp_long_term_forecasting import Exp_Long_Term_Forecast
@@ -12,12 +13,88 @@ from utils.print_args import print_args
 import random
 import numpy as np
 
-if __name__ == '__main__':
-    fix_seed = 2021
-    random.seed(fix_seed)
-    torch.manual_seed(fix_seed)
-    np.random.seed(fix_seed)
 
+def main(args, Exp):
+    fix_seed_list = range(2024, 2024 + args.itr)
+
+    # Some loaders rewrite args.seq_len on their first construction to convert the
+    # CLI value into row counts (Dataset_EastSound: hours -> rows, i.e. //4) and
+    # guard against re-converting. build_setting must therefore pin the values the
+    # run was launched with: reading args.seq_len per iteration puts iter0 under
+    # e.g. 12_3/ and iters 1..N-1 under 3_3/, so only iter0 is picked up by
+    # analyze_results.py -- and for seq_len=48 the mutated 12_* path collides with
+    # a genuine 12_* run.
+    launch_seq_len = args.seq_len
+    launch_pred_len = args.pred_len
+
+    def build_setting(subfolder, ii):
+        # Clean nested storage layout, mirroring PyOmniTS_v2:
+        #   storage/{data}/{model_id}/{seq_len}_{pred_len}/{timestamp}/iter{ii}
+        # The redundant {model_name}/flattened-hyperparam folder name was removed
+        # (model_id already identifies model+dataset+variant); {timestamp} keeps
+        # re-runs from overwriting. exp_*.py split off the trailing /{ii}.
+        return '{}/{}/{}_{}/{}/{}'.format(
+            args.data,
+            args.model_id,
+            launch_seq_len,
+            launch_pred_len,
+            subfolder,
+            ii)
+
+    def train_with_auto_batch_reduction(setting):
+        """
+        Create Exp and run training, automatically reducing batch size on CUDA OOM errors.
+        """
+        while args.batch_size >= 1:
+            try:
+                exp = Exp(args)
+                exp.train(setting)
+                return exp
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                if args.batch_size == 1:
+                    print("CUDA OOM error even with batch_size=1. Training aborted.")
+                    exit(1)
+                new_batch_size = max(1, args.batch_size // 2)
+                print(f"CUDA OOM error! Reducing batch_size from {args.batch_size} to {new_batch_size} and retrying...")
+                args.batch_size = new_batch_size
+
+    def start_exp_train(subfolder, ii):
+        random.seed(fix_seed_list[ii])
+        torch.manual_seed(fix_seed_list[ii])
+        np.random.seed(fix_seed_list[ii])
+        setting = build_setting(subfolder, ii)
+        print('>>>>>>>start training : {}>>>>>>>>>>>>>>>>>>>>>>>>>>'.format(setting))
+        exp = train_with_auto_batch_reduction(setting)
+        return exp, setting
+
+    def empty_cache():
+        if args.gpu_type == 'mps':
+            torch.backends.mps.empty_cache()
+        elif args.gpu_type == 'cuda':
+            torch.cuda.empty_cache()
+
+    if args.is_training:
+        subfolder = datetime.datetime.now().strftime("%Y_%m%d_%H%M")
+        for ii in range(args.itr):
+            exp, setting = start_exp_train(subfolder, ii)
+            print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
+            exp.test(setting)
+            empty_cache()
+    else:
+        subfolder = datetime.datetime.now().strftime("%Y_%m%d_%H%M")
+        for ii in range(args.itr):
+            random.seed(fix_seed_list[ii])
+            torch.manual_seed(fix_seed_list[ii])
+            np.random.seed(fix_seed_list[ii])
+            setting = build_setting(subfolder, ii)
+            exp = Exp(args)
+            print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
+            exp.test(setting, test=1)
+            empty_cache()
+
+
+if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='TimesNet')
 
     # basic config
@@ -37,7 +114,8 @@ if __name__ == '__main__':
     parser.add_argument('--target', type=str, default='OT', help='target feature in S or MS task')
     parser.add_argument('--freq', type=str, default='h',
                         help='freq for time features encoding, options:[s:secondly, t:minutely, h:hourly, d:daily, b:business days, w:weekly, m:monthly], you can also use more detailed freq like 15min or 3h')
-    parser.add_argument('--checkpoints', type=str, default='./checkpoints/', help='location of model checkpoints')
+    parser.add_argument('--storage', type=str, default='./storage/', help='location of model checkpoints')
+    parser.add_argument('--use_clr', type=int, default=1, help='use Centered Log-Ratio transformation for microbiome data; True 1 False 0')
 
     # forecasting task
     parser.add_argument('--seq_len', type=int, default=96, help='input sequence length')
@@ -78,7 +156,21 @@ if __name__ == '__main__':
                         help='0: channel dependence 1: channel independence for FreTS model')
     parser.add_argument('--decomp_method', type=str, default='moving_avg',
                         help='method of series decompsition, only support moving_avg or dft_decomp')
-    parser.add_argument('--use_norm', type=int, default=1, help='whether to use normalize; True 1 False 0')
+    parser.add_argument('--impute', type=str, default='forward_fill',
+                        choices=['forward_fill', 'backward_fill', 'zero_fill'],
+                        help='how NaN rows in the micro datasets are filled, in data space, '
+                             'before the model sees them; this is the only place missingness is handled')
+    parser.add_argument('--revin', type=int, default=1,
+                        help='canonical RevIN (layers/StandardNorm.Normalize) at experiment level, '
+                             'applied identically to every model; 0=off 1=on')
+    parser.add_argument('--mask_revin', type=int, default=0,
+                        help='mask-aware RevIN: take the window statistics from OBSERVED '
+                             'timesteps only, and force unobserved timesteps to 0 in normalised '
+                             'space (== mean-fill in data space), so the --impute fill value '
+                             'never reaches the model. Requires --revin 1 and a microbiome '
+                             'dataset; 0=off 1=on. Additive: --revin 1 alone is unchanged.')
+    parser.add_argument('--save_arrays', type=int, default=1, help='save pred/true/input npy arrays after testing; True 1 False 0')
+    parser.add_argument('--save_split_arrays', type=int, default=0, help='also save train/val split predictions after testing; True 1 False 0')
     parser.add_argument('--down_sampling_layers', type=int, default=0, help='num of down sampling layers')
     parser.add_argument('--down_sampling_window', type=int, default=1, help='down sampling window size')
     parser.add_argument('--down_sampling_method', type=str, default=None,
@@ -86,11 +178,30 @@ if __name__ == '__main__':
     parser.add_argument('--seg_len', type=int, default=96,
                         help='the length of segmen-wise iteration of SegRNN')
 
+    # MC_prediction (graph-based dilated TCN) params
+    parser.add_argument('--kernel_size', type=int, default=3, help='MC_prediction: dilated conv kernel size')
+    parser.add_argument('--n_layers', type=int, default=2, help='MC_prediction: dilated layers per block')
+    parser.add_argument('--mc_gcn_order', type=int, default=1, help='MC_prediction: graph-conv hop order')
+    parser.add_argument('--mc_cluster_mode', type=str, default=None,
+                        help="MC_prediction: 'abund' for abundance clustering; None for joint/individual")
+    parser.add_argument('--n_per_group', type=int, default=5,
+                        help='MC_prediction: taxa per cluster when mc_cluster_mode=abund')
+    parser.add_argument('--mc_graph_matrix_path', type=str, default=None,
+                        help='MC_prediction: path to (V×V) .npy adjacency for joint mode (else identity)')
+    parser.add_argument('--mc_use_timestamps', type=int, default=0,
+                        help='MC_prediction: append first x_mark channel as a 2nd input channel; True 1 False 0')
+    parser.add_argument('--mc_graph_source', type=str, default='train',
+                        choices=['train', 'all', 'none'],
+                        help="MC_prediction: series the graphical-lasso adjacency is learned from. "
+                             "'train' (default) = training rows only, leakage-free; "
+                             "'all' = full series, reproducing the original's find_best_graph; "
+                             "'none' = identity (joint) / ones (abund) placeholder")
+
     # optimization
-    parser.add_argument('--num_workers', type=int, default=10, help='data loader num workers')
+    parser.add_argument('--num_workers', type=int, default=0, help='data loader num workers')
     parser.add_argument('--itr', type=int, default=1, help='experiments times')
     parser.add_argument('--train_epochs', type=int, default=10, help='train epochs')
-    parser.add_argument('--batch_size', type=int, default=32, help='batch size of train input data')
+    parser.add_argument('--batch_size', type=int, default=16, help='batch size of train input data')
     parser.add_argument('--patience', type=int, default=3, help='early stopping patience')
     parser.add_argument('--learning_rate', type=float, default=0.0001, help='optimizer learning rate')
     parser.add_argument('--des', type=str, default='test', help='exp description')
@@ -158,6 +269,25 @@ if __name__ == '__main__':
     parser.add_argument('--pos', type=int, choices=[0, 1], default=1, help='Positional Embedding. Set pos to 0 or 1')
 
     args = parser.parse_args()
+
+    if args.mask_revin:
+        # Only the microbiome loaders emit an observation mask (micro_loader.row_mask).
+        _MASK_AWARE_DATA = {'EastSound', 'SPOT', 'Limony', 'MovingQiita',
+                            'MC_Microbiome', 'Chrismas'}
+        if not args.revin:
+            parser.error('--mask_revin 1 requires --revin 1. Masked RevIN is a variant of '
+                         'RevIN, not a replacement: with --revin 0 there is no normalised '
+                         'space to re-zero the unobserved steps into. Refusing rather than '
+                         'implying --revin 1, so the model_id cannot claim something the '
+                         'run did not do.')
+        if args.task_name != 'long_term_forecast':
+            parser.error(f'--mask_revin 1 is only implemented for '
+                         f'--task_name long_term_forecast (got {args.task_name!r}).')
+        if args.data not in _MASK_AWARE_DATA:
+            parser.error(f'--mask_revin 1 needs a loader that emits an observation mask; '
+                         f'--data {args.data} does not. Supported: '
+                         f'{sorted(_MASK_AWARE_DATA)}')
+
     if torch.cuda.is_available() and args.use_gpu:
         args.device = torch.device('cuda:{}'.format(args.gpu))
         print('Using GPU')
@@ -192,67 +322,9 @@ if __name__ == '__main__':
     else:
         Exp = Exp_Long_Term_Forecast
 
-    if args.is_training:
-        for ii in range(args.itr):
-            # setting record of experiments
-            exp = Exp(args)  # set experiments
-            setting = '{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_dt{}_{}_{}'.format(
-                args.task_name,
-                args.model_id,
-                args.model,
-                args.data,
-                args.features,
-                args.seq_len,
-                args.label_len,
-                args.pred_len,
-                args.d_model,
-                args.n_heads,
-                args.e_layers,
-                args.d_layers,
-                args.d_ff,
-                args.expand,
-                args.d_conv,
-                args.factor,
-                args.embed,
-                args.distil,
-                args.des, ii)
-
-            print('>>>>>>>start training : {}>>>>>>>>>>>>>>>>>>>>>>>>>>'.format(setting))
-            exp.train(setting)
-
-            print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
-            exp.test(setting)
-            if args.gpu_type == 'mps':
-                torch.backends.mps.empty_cache()
-            elif args.gpu_type == 'cuda':
-                torch.cuda.empty_cache()
-    else:
-        exp = Exp(args)  # set experiments
-        ii = 0
-        setting = '{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_dt{}_{}_{}'.format(
-            args.task_name,
-            args.model_id,
-            args.model,
-            args.data,
-            args.features,
-            args.seq_len,
-            args.label_len,
-            args.pred_len,
-            args.d_model,
-            args.n_heads,
-            args.e_layers,
-            args.d_layers,
-            args.d_ff,
-            args.expand,
-            args.d_conv,
-            args.factor,
-            args.embed,
-            args.distil,
-            args.des, ii)
-
-        print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
-        exp.test(setting, test=1)
-        if args.gpu_type == 'mps':
-            torch.backends.mps.empty_cache()
-        elif args.gpu_type == 'cuda':
-            torch.cuda.empty_cache()
+    try:
+        main(args, Exp)
+    except KeyboardInterrupt:
+        print("\nProcess interrupted...")
+    except Exception as e:
+        raise

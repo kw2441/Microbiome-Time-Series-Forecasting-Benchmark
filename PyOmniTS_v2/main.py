@@ -39,14 +39,7 @@ class ExperimentRunner:
     
     def _create_output_path(self) -> Path:
         """Create and return the output path for checkpoints."""
-        path = (Path(self.configs.checkpoints) / 
-                self.configs.dataset_name / 
-                self.configs.dataset_id / 
-                self.configs.model_name / 
-                self.configs.model_id / 
-                f"{self.configs.seq_len}_{self.configs.pred_len}" / 
-                self.configs.subfolder_train / 
-                f"iter{self.configs.itr_i}")
+        path = self.configs.storage_path()
         path.mkdir(parents=True, exist_ok=True)
         return path
     
@@ -58,11 +51,13 @@ class ExperimentRunner:
         with open(path / "configs.yaml", 'w', encoding='utf-8') as f:
             yaml.dump(asdict(self.configs), f, default_flow_style=False)
     
-    def _init_wandb(self, path: Path):
+    def _init_wandb(self, path: Path | None):
         """
         Major logics:
         1. Initialize Weights & Biases tracking if enabled.
         2. Overwrite self.configs with hyperparameter settings when --sweep 1.
+        3. In sweep mode, also set configs.subfolder_train from hyperparam values
+           (call this before _create_output_path() so the path reflects the config).
         """
         if self.configs.wandb and accelerator.is_main_process:
             import wandb
@@ -79,13 +74,18 @@ class ExperimentRunner:
                 },
                 dir=path
             )
-            
+
             # Overwrite hyperparameters when sweeping
             if self.configs.sweep:
                 assert self.hyperparameters_sweep is not None, \
                     "Please provide 'hyperparameters_sweep' when using --sweep 1."
                 for attr_name in self.hyperparameters_sweep.keys():
                     setattr(self.configs, attr_name, getattr(wandb.config, attr_name))
+                # Name the storage folder after the chosen hyperparameter values
+                self.configs.subfolder_train = "_".join(
+                    f"{k}{getattr(self.configs, k)}"
+                    for k in self.hyperparameters_sweep.keys()
+                )
     
     def _run_with_batch_reduction(self, func, operation_name: str):
         """
@@ -97,10 +97,11 @@ class ExperimentRunner:
         """
         original_batch_size = self.configs.batch_size
         
-        torch.cuda.set_per_process_memory_fraction(0.95) # avoid speed slowdown caused by UVM
+        if self.configs.use_gpu:
+            torch.cuda.set_per_process_memory_fraction(0.95) # avoid speed slowdown caused by UVM
         while self.configs.batch_size >= 1:
             try:
-                if self.configs.batch_size == 1:
+                if self.configs.use_gpu and self.configs.batch_size == 1:
                     torch.cuda.set_per_process_memory_fraction(1.0) # allow using UVM only when batch size is 1
                 return func()
             except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
@@ -145,12 +146,18 @@ class ExperimentRunner:
         Train the model with automatic batch size reduction.
         Major logics:
         1. Invoke Exp_Main.train() once, which also calls Exp_Main.vali()
+        In sweep mode, wandb is initialized first so hyperparameter values are
+        available to name the storage folder before the path is created.
         """
-        path = self._create_output_path()
+        if self.configs.sweep:
+            self._init_wandb(path=None)  # applies wandb.config and sets subfolder_train
+            path = self._create_output_path()
+        else:
+            path = self._create_output_path()
+            self._init_wandb(path)
         logger.info(f"Training iter{self.configs.itr_i} save to: {path}")
-        
+
         self._save_configs(path)
-        self._init_wandb(path)
         accelerator.project_configuration.set_directories(project_dir=path)
         
         self.exp = Exp_Main(self.configs)
@@ -179,14 +186,14 @@ class ExperimentRunner:
         Run hyperparameter sweep.
         1. Force overwrite some configs.
         2. Invoke self.train() & self.test() once.
+        Note: subfolder_train is set by _init_wandb() from hyperparam values, not a timestamp.
         """
         logger.info('>>>>>>> sweeping start <<<<<<<')
-        
-        self.configs.subfolder_train = datetime.datetime.now().strftime("%Y_%m%d_%H%M")
+
         self.configs.wandb = 1
         self.configs.itr = 1
         self.configs.itr_i = 0
-        
+
         logger.debug('wandb=1: Weight & Bias logging is automatically enabled')
         logger.debug('itr=1: training iteration is automatically overwritten to 1')
         
@@ -200,8 +207,9 @@ class ExperimentRunner:
         1. Run self.train() for 'configs.itr' times using different random seeds.
         2. Invoke self.test() once.
         """
-        self.configs.subfolder_train = datetime.datetime.now().strftime("%Y_%m%d_%H%M")
-        
+        if not self.configs.subfolder_train:
+            self.configs.subfolder_train = datetime.datetime.now().strftime("%Y_%m%d_%H%M")
+
         for i in range(self.configs.itr):
             self.configs.itr_i = i
             self._setup_random_seeds(i)
@@ -283,36 +291,72 @@ class SweepManager:
             "parameters": hyperparameters
         }
         
-        temp_file_path = "storage/tmp.txt"
-        
+        temp_file_path = Path("storage/tmp.txt")
+        temp_file_path.parent.mkdir(parents=True, exist_ok=True)
+
         if accelerator.is_main_process:
             sweep_id = wandb.sweep(
                 sweep=sweep_configuration, 
                 project="YOUR_PROJECT_NAME"
             )
-            with open(temp_file_path, mode='w', encoding="utf-8") as f:
-                f.write(sweep_id)
-        
+            temp_file_path.write_text(sweep_id, encoding="utf-8")
+
         accelerator.wait_for_everyone()
-        
-        with open(temp_file_path, mode='r', encoding="utf-8") as f:
-            sweep_id = f.readline()
+
+        sweep_id = temp_file_path.read_text(encoding="utf-8").strip()
         
         return sweep_id, max_count
     
+    def _run_best_config(self, sweep_id: str, original_itr: int):
+        """
+        After sweep completes, find the best run via wandb API, apply its
+        hyperparameters to configs, then run full multi-iteration training.
+        """
+        import wandb
+
+        logger.info("Sweep complete. Querying wandb for best hyperparameter config...")
+        api = wandb.Api()
+        sweep = api.sweep(f"YOUR_PROJECT_NAME/{sweep_id}")
+
+        valid_runs = [r for r in sweep.runs if "loss_val_best" in r.summary]
+        if not valid_runs:
+            logger.error("No completed sweep runs with 'loss_val_best' found. Skipping multi-iteration training.")
+            return
+
+        best_run = min(valid_runs, key=lambda r: r.summary["loss_val_best"])
+        logger.info(f"Best sweep run: {best_run.id}, loss_val_best={best_run.summary['loss_val_best']:.6f}")
+
+        for attr_name in self.hyperparameters_sweep.keys():
+            if attr_name in best_run.config:
+                setattr(self.configs, attr_name, best_run.config[attr_name])
+                logger.info(f"  Best {attr_name} = {best_run.config[attr_name]}")
+
+        self.configs.sweep = 0
+        self.configs.is_training = 1
+        self.configs.itr = original_itr
+        self.configs.subfolder_train = "best_" + "_".join(
+            f"{k}{getattr(self.configs, k)}"
+            for k in self.hyperparameters_sweep.keys()
+        )
+
+        logger.info(f"Running {self.configs.itr} iteration(s) with best hyperparameters...")
+        main(self.configs)
+
     def run_sweep(self):
         """
         Execute the hyperparameter sweep.
         Major logics:
         1. self.create_sweep() -> self.discover_hyperparameters()
         2. wandb.agent() -> ExperimentRunner.run_sweep()
+        3. _run_best_config() -> multi-iteration training with best hyperparameters
         """
         sweep_id, max_count = self.create_sweep()
-        
+        original_itr = self.configs.itr
+
         def sweep_main():
             runner = ExperimentRunner(self.configs, self.hyperparameters_sweep)
             runner.run_sweep()
-        
+
         import wandb
         wandb.agent(
             sweep_id,
@@ -320,6 +364,8 @@ class SweepManager:
             project="YOUR_PROJECT_NAME",
             count=max_count
         )
+
+        self._run_best_config(sweep_id, original_itr)
 
 
 def main(configs: ExpConfigs, hyperparameters_sweep: dict = None):

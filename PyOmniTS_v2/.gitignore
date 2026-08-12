@@ -68,3 +68,11 @@ coverage.xml
 # Sphinx documentation
 docs/_build/
 models/CSDI/noise
+
+# --- benchmark fork: derived analysis outputs are not published ---
+analysis_results/
+
+# SLURM job logs are run output, not code -- ~100 MB of .out/.err per arm.
+scripts/**/logs/
+*.out
+*.err

@@ -1,5 +1,13 @@
 from data_provider.data_loader import Dataset_ETT_hour, Dataset_ETT_minute, Dataset_Custom, Dataset_M4, PSMSegLoader, \
     MSLSegLoader, SMAPSegLoader, SMDSegLoader, SWATSegLoader, UEAloader
+from data_provider.micro_loader import (
+    Dataset_EastSound,
+    Dataset_SPOT,
+    Dataset_Limony,
+    Dataset_MovingQiita,
+    Dataset_MC_Microbiome,
+    Dataset_Chrismas,
+)
 from data_provider.uea import collate_fn
 from torch.utils.data import DataLoader
 
@@ -15,7 +23,13 @@ data_dict = {
     'SMAP': SMAPSegLoader,
     'SMD': SMDSegLoader,
     'SWAT': SWATSegLoader,
-    'UEA': UEAloader
+    'UEA': UEAloader,
+    'EastSound': Dataset_EastSound,
+    'SPOT': Dataset_SPOT,
+    'Limony': Dataset_Limony,
+    'MovingQiita': Dataset_MovingQiita,
+    'MC_Microbiome': Dataset_MC_Microbiome,
+    'Chrismas': Dataset_Chrismas,
 }
 
 
@@ -64,18 +78,38 @@ def data_provider(args, flag):
     else:
         if args.data == 'm4':
             drop_last = False
-        data_set = Data(
-            args = args,
-            root_path=args.root_path,
-            data_path=args.data_path,
-            flag=flag,
-            size=[args.seq_len, args.label_len, args.pred_len],
-            features=args.features,
-            target=args.target,
-            timeenc=timeenc,
-            freq=freq,
-            seasonal_patterns=args.seasonal_patterns
-        )
+
+        # Check if the dataset supports use_clr / impute parameters
+        if args.data in ['EastSound', 'SPOT', 'Limony', 'MovingQiita', 'MC_Microbiome', 'Chrismas']:
+            use_clr = getattr(args, 'use_clr', True)
+            impute  = getattr(args, 'impute', 'forward_fill')
+            data_set = Data(
+                args = args,
+                root_path=args.root_path,
+                data_path=args.data_path,
+                flag=flag,
+                size=[args.seq_len, args.label_len, args.pred_len],
+                features=args.features,
+                target=args.target,
+                timeenc=timeenc,
+                freq=freq,
+                seasonal_patterns=args.seasonal_patterns,
+                use_clr=use_clr,
+                impute=impute,
+            )
+        else:
+            data_set = Data(
+                args = args,
+                root_path=args.root_path,
+                data_path=args.data_path,
+                flag=flag,
+                size=[args.seq_len, args.label_len, args.pred_len],
+                features=args.features,
+                target=args.target,
+                timeenc=timeenc,
+                freq=freq,
+                seasonal_patterns=args.seasonal_patterns
+            )
         print(flag, len(data_set))
         data_loader = DataLoader(
             data_set,

@@ -74,7 +74,8 @@ class Model(nn.Module):
 
     def forecast(self, x_enc):
         # Encoder
-        return self.encoder(x_enc)
+        dec_out = self.encoder(x_enc)
+        return dec_out
 
     def imputation(self, x_enc):
         # Encoder

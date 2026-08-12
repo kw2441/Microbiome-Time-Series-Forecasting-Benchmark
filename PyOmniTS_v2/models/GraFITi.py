@@ -5,6 +5,7 @@ from einops import *
 from torch import Tensor
 
 from layers.GraFITi import GraFITi_layers
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -29,6 +30,8 @@ class Model(nn.Module):
         self.latent_dim = configs.d_model # 128
         self.n_layers = configs.n_layers # 2
         self.enc = GraFITi_layers.Encoder(self.dim, self.latent_dim, self.n_layers, self.attn_head, self.configs.task_name, self.configs.n_classes)
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def get_extrapolation(self, context_x, context_w, target_x, target_y, exp_stage):
         context_mask = context_w[:, :, self.dim:]
@@ -72,6 +75,8 @@ class Model(nn.Module):
                 logger.warning(f"y_class is missing for the model input. This is only reasonable when the model is testing flops!")
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
 
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
         x_mark = x_mark[:, :, 0]
         y_mark = y_mark[:, :, 0]
 
@@ -118,10 +123,18 @@ class Model(nn.Module):
             target_U_ = output_dict["target_U_"]
             target_mask_ = output_dict["target_mask_"]
             if exp_stage in ["train", "val"]:
+                # Do NOT project here. pred is flattened (B, N_obs), so RevIN
+                # denorm in Exp_Main is shape-guarded away — projecting now would
+                # clip-renormalise in normalized (zero-mean) space, clamping ~half
+                # the entries to 0 with no gradient. Hand the observation indices
+                # to Exp_Main instead, which denormalizes per observation and then
+                # projects, matching the order dense models get.
                 return {
                     "pred": output,
                     "true": target_U_,
-                    "mask": target_mask_
+                    "mask": target_mask_,
+                    "obs_time_indices": output_dict["time_indices_"],
+                    "obs_channel_indices": output_dict["channel_indices_"]
                 }
             else:
                 # convert the compressed tensor back to shape [batch_size, seq_len + pred_len, ndims] when testing
@@ -132,11 +145,14 @@ class Model(nn.Module):
                 )
                 f_dim = -1 if self.configs.features == 'MS' else 0
                 PRED_LEN = y.shape[1]
-                return {
+                _ret = {
                     "pred": pred[:, -PRED_LEN:, f_dim:],
                     "true": y[:, :, f_dim:],
                     "mask": y_mask[:, :, f_dim:]
                 }
+                if self.use_divmean:
+                    _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+                return _ret
         elif self.configs.task_name == "classification":
             output_class = output_dict["output_class"]
             return {

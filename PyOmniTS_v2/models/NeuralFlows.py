@@ -12,6 +12,7 @@ from layers.NeuralFlows.models import (
     GRUFlow,
     ResNetFlow,
 )
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -38,12 +39,15 @@ class Model(nn.Module):
         z0_prior = Normal(torch.Tensor([0.0]), torch.Tensor([1.]))
 
         self.model = self.create_LatentODE_model(
-            configs=configs, 
-            input_dim=configs.enc_in, 
-            z0_prior=z0_prior, 
-            obsrv_std=obsrv_std, 
-            device=configs.gpu_id, 
+            configs=configs,
+            input_dim=configs.enc_in,
+            z0_prior=z0_prior,
+            obsrv_std=obsrv_std,
+            device=configs.gpu_id,
         )
+
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
         if configs.task_name == "classification":
             logger.exception("NeuralFlows does not support classification task!", stack_info=True)
@@ -76,6 +80,13 @@ class Model(nn.Module):
         if y_mask is None:
             y_mask = torch.ones_like(y, device=y.device, dtype=y.dtype)
 
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
+
+        # NeuralFlows' internal check_mask asserts masked positions are exactly 0;
+        # RevIN normalization can make them non-zero, so re-zero them here.
+        x = x * x_mask
+
         # Encoder_z0_ODE_RNN minimum_step could be too small, or DiffeqSolver odeint raise "t must be strictly increasing or decreasing". Temporally reset timesteps
         # mark = torch.arange(x.shape[1] + y.shape[1], device=x.device, dtype=x.dtype) / (x.shape[1] + y.shape[1])
         # x_mark = mark[:x.shape[1]]
@@ -97,12 +108,16 @@ class Model(nn.Module):
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast", "imputation"]:
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
-                "pred": torch.mean(pred, dim=0)[:, -PRED_LEN:, f_dim:],
+            pred_out = torch.mean(pred, dim=0)
+            _ret = {
+                "pred": pred_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:],
                 "loss": loss
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError()
 

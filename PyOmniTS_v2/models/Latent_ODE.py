@@ -10,6 +10,7 @@ from layers.Latent_ODE.diffeq_solver import DiffeqSolver
 from layers.Latent_ODE.encoder_decoder import *
 from layers.Latent_ODE.latent_ode import LatentODE
 from layers.Latent_ODE.ode_func import ODEFunc, ODEFunc_w_Poisson
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -47,6 +48,11 @@ class Model(nn.Module):
             logger.exception("Latent ODE does not support classification task!", stack_info=True)
             exit(1)
 
+        self.use_norm = bool(configs.use_norm)
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
+
     def forward(
         self,
         x: Tensor, 
@@ -73,6 +79,12 @@ class Model(nn.Module):
             y_mark = repeat(torch.arange(end=y.shape[1], dtype=y.dtype, device=y.device) / y.shape[1], "L -> B L 1", B=y.shape[0])
         if y_mask is None:
             y_mask = torch.ones_like(y, device=y.device, dtype=y.dtype)
+        # END adaptor
+
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
 
         # Encoder_z0_ODE_RNN minimum_step could be too small, or DiffeqSolver odeint raise "t must be strictly increasing or decreasing". Temporally reset timesteps
         # mark = torch.arange(x.shape[1] + y.shape[1], device=x.device, dtype=x.dtype) / (x.shape[1] + y.shape[1])
@@ -94,12 +106,18 @@ class Model(nn.Module):
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast", "imputation"]:
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
-                "pred": torch.mean(pred, dim=0)[:, -PRED_LEN:, f_dim:],
+            pred_out = torch.mean(pred, dim=0)
+            if self.use_norm:
+                pred_out = self.norm_layer(pred_out, "denorm")
+            _ret = {
+                "pred": pred_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:],
                 "loss": loss
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError()
 

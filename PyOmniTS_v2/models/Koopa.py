@@ -6,6 +6,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from data.data_provider.data_factory import data_provider
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -81,6 +82,11 @@ class Model(nn.Module):
             logger.exception("Koopa does not support classification task!", stack_info=True)
             exit(1)
 
+        self.use_norm = bool(configs.use_norm)
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
+
     def _get_mask_spectrum(self, configs):
         """
         get shared frequency spectrums
@@ -135,16 +141,26 @@ class Model(nn.Module):
             y_mask = torch.ones_like(y, device=y.device, dtype=y.dtype)
         # END adaptor
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
+
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast", "imputation"]:
             dec_out = self.forecast(x)
 
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                dec_out = self.norm_layer(dec_out, "denorm")
+            _ret = {
                 "pred": dec_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError()
 

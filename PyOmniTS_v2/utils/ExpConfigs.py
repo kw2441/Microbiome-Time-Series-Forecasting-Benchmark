@@ -40,6 +40,9 @@ class ExpConfigs:
     target_variable_name: str
     train_val_loader_drop_last: int
     train_val_loader_shuffle: int
+    use_clr: int
+    use_divmean: int
+    smoothing_factor: int
 
     # forecasting task
     label_len: int
@@ -81,6 +84,10 @@ class ExpConfigs:
     save_cache_arrays: int
     test_all: int
     test_dataset_statistics: int
+    save_split_arrays: int
+    permute_test_input: int
+    permute_feature_test_input: int
+    randomize_test_input: int
     test_flop: int
     test_gpu_memory: int
     test_train_time: int
@@ -114,6 +121,7 @@ class ExpConfigs:
     patch_stride: int
     revin: int
     revin_affine: int
+    use_norm: int
     scale_factor: int
     top_k: int = field(metadata={"sweep": [3, 5]})
     # Adaptor
@@ -169,6 +177,15 @@ class ExpConfigs:
     # tPatchGNN
     tpatchgnn_te_dim: int
 
+    # MC_prediction specific
+    mc_graph_matrix_path: Optional[str] = None  # path to precomputed .npy adjacency matrix
+    mc_use_timestamps: int = 0                   # append x_mark[:,0] as 2nd input channel
+    mc_use_y_mark: int = 0                       # use y_mark query timestamps in decoder (irregular prediction timepoints)
+    mc_gcn_order: int = 1                        # GCN hop order (1=original, 2=two-hop)
+    mc_splits: list = field(default_factory=lambda: [0.8, 0.05, 0.15])  # MC_Microbiome time-step split ratios
+    mc_cluster_mode: Optional[str] = None        # None=individual/joint, 'abund'=abundance clustering
+    n_per_group: int = 5                         # taxa per cluster when mc_cluster_mode='abund'
+
     # Used to be compatible with ipython. Never used
     f: int = 1
 
@@ -178,6 +195,25 @@ class ExpConfigs:
     patch_len_max_irr: int | None = None # maximum number of observations along time dimension in a patch of x, set in irregular time series datasets
     subfolder_train: str = "" # timestamp of training in format %Y_%m%d_%H%M
     itr_i: int = 0 # current training iteration. [0, itr-1]
+
+    def storage_path(self, *, with_subfolder: bool = True, with_iter: bool = True):
+        """Single source of truth for the experiment storage hierarchy.
+
+        Layout: {checkpoints}/{dataset_name}/{model_id}/{seq_len}_{pred_len}/{subfolder_train}/iter{itr_i}
+        The redundant {model_name} level was removed (model_id already begins with
+        the model name). Pass with_subfolder/with_iter=False to get a parent prefix
+        (e.g. for discovering the latest run during testing).
+        """
+        from pathlib import Path
+        p = (Path(self.checkpoints) /
+             self.dataset_name /
+             self.model_id /
+             f"{self.seq_len}_{self.pred_len}")
+        if with_subfolder:
+            p = p / self.subfolder_train
+        if with_iter:
+            p = p / f"iter{self.itr_i}"
+        return p
 
 class ExpConfigsTracker:
     """Wrapper that tracks which ExpConfigs attributes are accessed"""

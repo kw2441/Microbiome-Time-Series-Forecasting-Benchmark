@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from einops import rearrange, repeat
 from torch import Tensor
 
+from layers.RevIN.RevIN import MaskedDivMean
 from layers.Warpformer.Layers import EncoderLayer
 from layers.Warpformer.Modules import Attention
 from layers.Warpformer.WarpingLayer import Almtx
@@ -127,6 +128,8 @@ class Model(nn.Module):
         self.agg_attention = Attention_Aggregator(configs.d_model, task=task)
         self.agg_attention_wo_feature = Attention_Aggregator_wo_Feature(configs.d_model, task=task)
         self.linear = nn.Linear(configs.d_model*warp_layer_num, configs.d_model)
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
         if configs.task_name in ["short_term_forecast", "long_term_forecast"]:
             self.linear_predict = nn.Linear(configs.d_model, configs.pred_len_max_irr or configs.pred_len)
         elif configs.task_name == "classification":
@@ -170,6 +173,9 @@ class Model(nn.Module):
             if self.configs.task_name == "classification":
                 logger.warning(f"y_class is missing for the model input. This is only reasonable when the model is testing flops!")
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
+
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
 
         event_time = x_mark[:, :, 0]
         event_value = x
@@ -253,11 +259,14 @@ class Model(nn.Module):
             output = rearrange(self.linear_predict(output), "B K L -> B L K")
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            _ret = {
                 "pred": output[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             return {
                 "pred_class": self.decoder_classification(output.view(BATCH_SIZE, -1)),

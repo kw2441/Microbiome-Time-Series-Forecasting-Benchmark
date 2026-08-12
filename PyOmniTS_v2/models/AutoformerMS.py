@@ -25,6 +25,7 @@ from layers.Formers.Autoformer_EncDec import (
     series_decomp,
 )
 from layers.Formers.Embed import DataEmbedding_ScaleFormer
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -100,6 +101,10 @@ class Model(nn.Module):
         if configs.task_name == "classification":
             logger.exception("AutoformerMS (Scaleformer) does not support classification task!", stack_info=True)
             exit(1)
+        self.use_norm = bool(configs.use_norm)
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def forward(
         self, 
@@ -130,6 +135,11 @@ class Model(nn.Module):
         x_dec = torch.cat([x[:, -self.label_len:, :], torch.zeros_like(y).float()], dim=1).float().to(x.device)
         x_mark_dec = torch.cat([x_mark[:, -self.label_len:, :], y_mark], dim=1).float().to(x_mark.device)
         # END adaptor
+
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
 
         scales = self.scales
         label_len = x_dec.shape[1]-self.pred_len
@@ -175,11 +185,17 @@ class Model(nn.Module):
             # handle the special Multi-variate to Single-variate forecast task
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
-                "pred": outputs[-1][:, -PRED_LEN:, f_dim:],
+            dec_out_coarse = outputs[-1]
+            if self.use_norm:
+                dec_out_coarse = self.norm_layer(dec_out_coarse, "denorm")
+            _ret = {
+                "pred": dec_out_coarse[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:],
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError()
 

@@ -9,7 +9,11 @@ from . import WPMixer, MultiPatchFormer, KANAD, MSGNet, TimeFilter
 # Optional models - gracefully skip if dependencies are missing
 try:
     from . import Mamba
-    MambaSimple = Mamba
+except ImportError:
+    Mamba = None
+
+try:
+    from . import MambaSimple
 except ImportError:
     MambaSimple = None
 

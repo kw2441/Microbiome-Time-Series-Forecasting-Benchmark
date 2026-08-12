@@ -5,7 +5,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from layers.Pathformer.layers.AMS import AMS
-from layers.RevIN.RevIN import RevIN
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -34,9 +34,10 @@ class Model(nn.Module):
         self.d_model = configs.d_model
         self.d_ff = configs.d_ff
         self.residual_connection = 1
-        self.revin = configs.revin
-        if self.revin:
-            self.revin_layer = RevIN(num_features=self.num_nodes, affine=False, subtract_last=False)
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=self.num_nodes)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
         self.start_fc = nn.Linear(in_features=1, out_features=self.d_model)
         self.AMS_lists = nn.ModuleList()
@@ -74,12 +75,12 @@ class Model(nn.Module):
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
         # END adaptor
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
         balance_loss = 0
-        # norm
-        if self.revin:
-            x = self.revin_layer(x, 'norm')
         out = self.start_fc(x.unsqueeze(-1))
-
 
         batch_size = x.shape[0]
 
@@ -90,19 +91,20 @@ class Model(nn.Module):
         out = out.permute(0,2,1,3).reshape(batch_size, self.num_nodes, -1)
         out = self.projections(out).transpose(2, 1)
 
-        # denorm
-        if self.revin:
-            out = self.revin_layer(out, 'denorm')
-
         if self.configs.task_name in ["short_term_forecast", "long_term_forecast", "imputation"]:
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                out = self.norm_layer(out, "denorm")
+            _ret = {
                 "pred": out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:],
                 "loss2": balance_loss
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError()
 

@@ -10,6 +10,7 @@ from layers.Formers.SelfAttention_Family import AttentionLayer, FullAttention
 from layers.Formers.Transformer_EncDec import Encoder as FormerEncoder
 from layers.Formers.Transformer_EncDec import EncoderLayer as FormerEncoderLayer
 from layers.TimeCHEAT.graph_layer import Encoder
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -92,6 +93,8 @@ class Model(nn.Module):
             self.dropout = nn.Dropout(dropout)
         else:
             raise NotImplementedError()
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def _split_patch(self, data, mask, time, i_patch):
         start, end, ref_points = self.patch_range[i_patch], self.patch_range[i_patch + 1], self.ref_points[i_patch].to(data.device)
@@ -186,6 +189,8 @@ class Model(nn.Module):
         y_mark = y_mark[:, :, 0]
         # END adaptor
 
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
         embedding, repr_var = self.embedding(
             vals=x,
             mask=x_mask,
@@ -206,12 +211,15 @@ class Model(nn.Module):
 
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            _ret = {
                 "pred": out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:],
                 "pred_repr_var": repr_var
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError()
 

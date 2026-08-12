@@ -12,6 +12,7 @@ from layers.higp_lib.nn.hierarchical.pyramidal_gnn import PyramidalGNN
 from layers.higp_lib.nn.utils import maybe_cat_emb
 from layers.tsl.nn.blocks import RNN, MLPDecoder
 from layers.tsl.nn.layers.base import NodeEmbedding
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -116,6 +117,10 @@ class HierarchicalTimeThanSpaceModel(nn.Module):
 
         # Initialize graph learner
         self.graph_learner = GraphLearner(configs.enc_in)
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def hierarchical_message_passing(self, x, **kwargs):
         raise NotImplementedError()
@@ -163,6 +168,10 @@ class HierarchicalTimeThanSpaceModel(nn.Module):
             edge_weight = edge_weight[0]
         # END adaptor
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
         x = repeat(x, "b n f -> b n f 1")
 
         # x.shape = [64, 12, 207, 1]
@@ -245,11 +254,16 @@ class HierarchicalTimeThanSpaceModel(nn.Module):
             pred = out.squeeze(-1)[:, :, :self.configs.c_out]
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                pred = self.norm_layer(pred, "denorm")
+            _ret = {
                 "pred": pred[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             # skip connection and decoder
             output = self.decoder_classification(torch.cat(outs, dim=1).view(BATCH_SIZE, -1))

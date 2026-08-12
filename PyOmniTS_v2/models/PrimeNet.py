@@ -16,6 +16,7 @@ from layers.PrimeNet.models import (
     TimeBERTForPretrainingV2,
     TimeBERTForRegression,
 )
+from layers.RevIN.RevIN import MaskedDivMean
 from loss_fns.CrossEntropyLoss import Loss as CrossEntropyLoss
 from loss_fns.MSE import Loss as MSE
 from utils.ExpConfigs import ExpConfigs
@@ -85,6 +86,8 @@ class Model(nn.Module):
             self.n_patch_all: int = math.ceil(configs.seq_len / configs.patch_len)
         else:
             raise NotImplementedError()
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def forward(
         self, 
@@ -134,6 +137,9 @@ class Model(nn.Module):
             raise NotImplementedError()
         # END adaptor
 
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
+
         out = self.model(
             torch.cat((observed_data, observed_mask, interp_mask), dim=-1),
             observed_tp
@@ -158,12 +164,15 @@ class Model(nn.Module):
             else:
                 logger.exception(f"Expect train_stage in [1, 2], got {train_stage=}")
                 exit(1)
-            return {
+            _ret = {
                 "pred": pred[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:],
                 "loss": loss
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             pred = self.decoder_classification(out["cls_pooling"].reshape(BATCH_SIZE, -1, self.rec_hidden).mean(1))
             if train_stage == 1: # pretraining. Use hybrid loss

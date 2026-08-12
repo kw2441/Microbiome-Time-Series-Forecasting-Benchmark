@@ -82,14 +82,33 @@ class StandardScaler():
 
 def visual(true, preds=None, name='./pic/test.pdf'):
     """
-    Results visualization
+    Results visualization. Accepts single arrays or lists of arrays.
+    When lists are provided, all samples are shown as subplots in one figure.
     """
-    plt.figure()
-    if preds is not None:
-        plt.plot(preds, label='Prediction', linewidth=2)
-    plt.plot(true, label='GroundTruth', linewidth=2)
-    plt.legend()
+    if isinstance(true, list):
+        n = len(true)
+        ncols = min(4, n)
+        nrows = math.ceil(n / ncols)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(5 * ncols, 3 * nrows))
+        axes = np.array(axes).reshape(-1)
+        for idx, ax in enumerate(axes):
+            if idx < n:
+                if preds is not None:
+                    ax.plot(preds[idx], label='Prediction', linewidth=2)
+                ax.plot(true[idx], label='GroundTruth', linewidth=2)
+                ax.legend(fontsize='small')
+                ax.set_title(f'Sample {idx}')
+            else:
+                ax.set_visible(False)
+        plt.tight_layout()
+    else:
+        plt.figure()
+        if preds is not None:
+            plt.plot(preds, label='Prediction', linewidth=2)
+        plt.plot(true, label='GroundTruth', linewidth=2)
+        plt.legend()
     plt.savefig(name, bbox_inches='tight')
+    plt.close()
 
 
 def adjustment(gt, pred):
@@ -118,3 +137,5 @@ def adjustment(gt, pred):
 
 def cal_accuracy(y_pred, y_true):
     return np.mean(y_pred == y_true)
+
+

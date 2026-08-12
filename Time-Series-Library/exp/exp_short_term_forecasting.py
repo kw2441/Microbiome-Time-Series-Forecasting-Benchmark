@@ -73,7 +73,11 @@ class Exp_Short_Term_Forecast(Exp_Basic):
 
             self.model.train()
             epoch_time = time.time()
-            for i, (batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(train_loader):
+            for i, batch in enumerate(train_loader):
+                # batch is 5 elements from the microbiome loaders (5th = observed-row mask)
+                # and 4 from every stock TSLib loader, so slice rather than unpack.
+                batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
+                batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
                 iter_count += 1
                 model_optim.zero_grad()
                 batch_x = batch_x.float().to(self.device)

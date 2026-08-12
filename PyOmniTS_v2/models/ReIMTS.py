@@ -11,6 +11,7 @@ import yaml
 from einops import rearrange, repeat
 from torch import Tensor
 
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -147,6 +148,10 @@ class Model(nn.Module):
                 configs=configs,
                 current_level=current_level + 1
             )
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def forward(
         self, 
@@ -184,6 +189,11 @@ class Model(nn.Module):
                 logger.warning(f"y_class is missing for the model input. This is only reasonable when the model is testing flops!")
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
         # END adaptor
+
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
 
         if self.current_level == 0:
             if self.configs.task_name in ["short_term_forecast", "long_term_forecast", "imputation"]:
@@ -247,9 +257,25 @@ class Model(nn.Module):
             if "pred_repr_obs" in backbone_output.keys():
                 # observational representation case
                 input_dict["x_repr_obs"] = self.patchify_repr_time(backbone_output["pred_repr_obs"])
-            
+
             next_model_output: dict[Tensor] = self.next_model(**input_dict) # recursively invoke model in next scale level
             if exp_stage in ["train", "val"]:
+                if self.current_level == 0 and self.configs.task_name in ["short_term_forecast", "long_term_forecast", "imputation"] and "pred" in next_model_output:
+                    f_dim = -1 if self.configs.features == 'MS' else 0
+                    PRED_LEN = y.shape[1]
+                    if self.use_norm:
+                        next_model_output["pred"] = self.norm_layer(next_model_output["pred"], "denorm")
+                    _ret = {
+                        "pred": next_model_output["pred"][:, -PRED_LEN:, f_dim:],
+                        "true": y[:, :, f_dim:],
+                        "mask": y_mask[:, :, f_dim:]
+                    }
+                    for k in next_model_output:
+                        if k not in _ret:
+                            _ret[k] = next_model_output[k]
+                    if self.use_divmean:
+                        _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+                    return _ret
                 return next_model_output
             elif exp_stage == "test":
                 if self.configs.task_name in ["short_term_forecast", "long_term_forecast", "imputation"]:
@@ -257,6 +283,21 @@ class Model(nn.Module):
                         next_model_output["pred"] = self.unpatchify(next_model_output["pred"])
                     if self.current_level == 0:
                         next_model_output["pred"] = next_model_output["pred"][:, -self.pred_len:]
+                        f_dim = -1 if self.configs.features == 'MS' else 0
+                        PRED_LEN = y.shape[1]
+                        if self.use_norm:
+                            next_model_output["pred"] = self.norm_layer(next_model_output["pred"], "denorm")
+                        _ret = {
+                            "pred": next_model_output["pred"][:, -PRED_LEN:, f_dim:],
+                            "true": y[:, :, f_dim:],
+                            "mask": y_mask[:, :, f_dim:]
+                        }
+                        for k in next_model_output:
+                            if k not in _ret:
+                                _ret[k] = next_model_output[k]
+                        if self.use_divmean:
+                            _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+                        return _ret
                 elif self.configs.task_name == "classification":
                     if next_model_output["pred_class"].shape[0] > BATCH_SIZE:
                         next_model_output["pred_class"] = self.unpatchify_classification(next_model_output["pred_class"])

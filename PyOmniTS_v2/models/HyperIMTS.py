@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from einops import *
 from torch import Tensor
 
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -47,6 +48,8 @@ class Model(nn.Module):
         )
 
         self.hypergraph_decoder = nn.Linear(3*self.d_model, 1)
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def forward(
         self, 
@@ -79,6 +82,8 @@ class Model(nn.Module):
         if y_mask is None:
             y_mask = torch.ones_like(y, device=y.device, dtype=y.dtype)
 
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
         BATCH_SIZE, SEQ_LEN, ENC_IN = x.shape
         _, PRED_LEN, _ = y.shape
         L = SEQ_LEN + PRED_LEN
@@ -192,10 +197,18 @@ class Model(nn.Module):
                 ], dim=-1)
             ).squeeze(-1)
             if exp_stage in ["train", "val"]:
+                # Do NOT project here. pred is flattened (B, N_obs), so RevIN
+                # denorm in Exp_Main is shape-guarded away — projecting now would
+                # clip-renormalise in normalized (zero-mean) space, clamping ~half
+                # the entries to 0 with no gradient. Hand the observation indices
+                # to Exp_Main instead, which denormalizes per observation and then
+                # projects, matching the order dense models get.
                 return {
                     "pred": pred_flattened,
                     "true": y_L_flattened,
-                    "mask": y_mask_L_flattened
+                    "mask": y_mask_L_flattened,
+                    "obs_time_indices": time_indices_flattened,
+                    "obs_channel_indices": variable_indices_flattened
                 }
             else:
                 # convert unpadded tensor back to shape [batch_size, seq_len + pred_len, enc_in] to align with the pipeline's unified api when testing
@@ -205,11 +218,14 @@ class Model(nn.Module):
                     original_shape=(BATCH_SIZE, SEQ_LEN + PRED_LEN, ENC_IN)
                 )
                 f_dim = -1 if self.configs.features == 'MS' else 0
-                return {
+                _ret = {
                     "pred": pred[:, -PRED_LEN:, f_dim:],
                     "true": y[:, :, f_dim:],
                     "mask": y_mask[:, :, f_dim:],
                 }
+                if self.use_divmean:
+                    _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+                return _ret
         else:
             raise NotImplementedError()
 

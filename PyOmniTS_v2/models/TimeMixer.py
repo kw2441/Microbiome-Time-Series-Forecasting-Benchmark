@@ -7,7 +7,7 @@ from torch import Tensor
 
 from layers.Formers.Autoformer_EncDec import series_decomp
 from layers.Formers.Embed import DataEmbedding_wo_pos
-from layers.TimeMixer.StandardNorm import Normalize
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -43,12 +43,10 @@ class Model(nn.Module):
 
         self.layer = configs.e_layers
 
-        self.normalize_layers = torch.nn.ModuleList(
-            [
-                Normalize(self.configs.enc_in, affine=True, non_norm=True if configs.timemixer_use_norm == 0 else False)
-                for i in range(configs.timemixer_down_sampling_layers + 1)
-            ]
-        )
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
         if configs.task_name in ['long_term_forecast', 'short_term_forecast']:
             self.predict_layers = torch.nn.ModuleList(
@@ -129,27 +127,40 @@ class Model(nn.Module):
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
 
         x_mark[x_mark == 1] = 0.9999
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
         # END adaptor
-
 
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast"]:
             dec_out = self.forecast(x, x_mark)
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                dec_out = self.norm_layer(dec_out, "denorm")
+            _ret = {
                 "pred": dec_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "imputation":
             dec_out = self.imputation(x, x_mark, x_mask)
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                dec_out = self.norm_layer(dec_out, "denorm")
+            _ret = {
                 "pred": dec_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             return {
                 "pred_class": self.classification(x, x_mark),
@@ -228,7 +239,6 @@ class Model(nn.Module):
         if x_mark_enc is not None:
             for i, x, x_mark in zip(range(len(x_enc)), x_enc, x_mark_enc):
                 B, T, N = x.size()
-                x = self.normalize_layers[i](x, 'norm')
                 if self.channel_independence == 1:
                     x = x.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)
                 x_list.append(x)
@@ -237,7 +247,6 @@ class Model(nn.Module):
         else:
             for i, x in zip(range(len(x_enc)), x_enc, ):
                 B, T, N = x.size()
-                x = self.normalize_layers[i](x, 'norm')
                 if self.channel_independence == 1:
                     x = x.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)
                 x_list.append(x)
@@ -262,7 +271,6 @@ class Model(nn.Module):
         dec_out_list = self.future_multi_mixing(B, enc_out_list, x_list)
 
         dec_out = torch.stack(dec_out_list, dim=-1).sum(-1)
-        dec_out = self.normalize_layers[0](dec_out, 'denorm')
         return dec_out
 
     def future_multi_mixing(self, B, enc_out_list, x_list):
@@ -319,7 +327,6 @@ class Model(nn.Module):
 
         for i, x in zip(range(len(x_enc)), x_enc, ):
             B, T, N = x.size()
-            x = self.normalize_layers[i](x, 'norm')
             if self.channel_independence == 1:
                 x = x.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)
             x_list.append(x)
@@ -337,7 +344,6 @@ class Model(nn.Module):
         dec_out = self.projection_layer(enc_out_list[0])
         dec_out = dec_out.reshape(B, self.configs.c_out, -1).permute(0, 2, 1).contiguous()
 
-        dec_out = self.normalize_layers[0](dec_out, 'denorm')
         return dec_out
 
     def imputation(self, x_enc, x_mark_enc, mask):

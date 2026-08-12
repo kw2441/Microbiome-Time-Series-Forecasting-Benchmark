@@ -10,6 +10,7 @@ from layers.GNeuralFlow.experiments.latent_ode.lib.encoder_decoder import Encode
 from layers.GNeuralFlow.experiments.latent_ode.lib.latent_ode import LatentODE
 from layers.GNeuralFlow.models.flow import CouplingFlow_latent, ResNetFlow
 from layers.GNeuralFlow.models.gru import GRUFlow
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -50,6 +51,9 @@ class Model(nn.Module):
         # Initialize graph learner
         self.graph_learner = GraphLearner(configs.enc_in)
 
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
+
     def forward(
         self,
         x: Tensor, 
@@ -77,6 +81,9 @@ class Model(nn.Module):
         if y_mask is None:
             y_mask = torch.ones_like(y, device=y.device, dtype=y.dtype)
 
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
+
         # We have to dynamically construct graph for input time series
         # Forward pass to get adjacency matrix
         adj_matrix = self.graph_learner().to(x.device)
@@ -98,12 +105,16 @@ class Model(nn.Module):
             )
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
-                "pred": torch.mean(pred, dim=0)[:, -PRED_LEN:, f_dim:],
+            pred_out = torch.mean(pred, dim=0)
+            _ret = {
+                "pred": pred_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:],
                 "loss": loss
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError()
 

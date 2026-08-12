@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from einops import repeat
 from torch import Tensor
 
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -37,6 +38,10 @@ class Model(nn.Module):
 
         flatten_dim = self.seq_len + (self.seq_len + self.pred_len) * self.feature_encode_dim
 
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
         self.feature_encoder = ResBlock(self.res_hidden, self.feature_encode_dim, dropout, bias)
         self.encoders = nn.Sequential(ResBlock(self.res_hidden, self.hidden_dim, dropout, bias),*([ ResBlock(self.res_hidden, self.hidden_dim, dropout, bias)]*(self.encoder_num-1)))
         if self.task_name in ['long_term_forecast', 'short_term_forecast', 'imputation']:
@@ -53,21 +58,10 @@ class Model(nn.Module):
             raise NotImplementedError()
         
     def forecast(self, x_enc, batch_y_mark):
-        # Normalization
-        means = x_enc.mean(1, keepdim=True).detach()
-        x_enc = x_enc - means
-        stdev = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5)
-        x_enc /= stdev
-        
         feature = self.feature_encoder(batch_y_mark)
         hidden = self.encoders(torch.cat([x_enc, feature.reshape(feature.shape[0], -1)], dim=-1))
         decoded = self.decoders(hidden).reshape(hidden.shape[0], self.pred_len, self.decode_dim)
         dec_out = self.temporalDecoder(torch.cat([feature[:,self.seq_len:], decoded], dim=-1)).squeeze(-1) + self.residual_proj(x_enc)
-        
-        
-        # De-Normalization 
-        dec_out = dec_out * (stdev[:, 0].unsqueeze(1).repeat(1, self.pred_len))
-        dec_out = dec_out + (means[:, 0].unsqueeze(1).repeat(1, self.pred_len))
         return dec_out
     
     def classification(self, x_enc, x_mark_enc):
@@ -122,16 +116,25 @@ class Model(nn.Module):
         y_mark[y_mark == 1] = 0.9999
         # END adaptor
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast", "imputation"]:
             batch_y_mark=torch.concat([x_mark, y_mark[:, -self.pred_len:, :]],dim=1)
             dec_out = torch.stack([self.forecast(x[:, :, feature], batch_y_mark) for feature in range(x.shape[-1])],dim=-1)
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                dec_out = self.norm_layer(dec_out, "denorm")
+            _ret = {
                 "pred": dec_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             return {
                 "pred_class": self.classification(x, x_mark),

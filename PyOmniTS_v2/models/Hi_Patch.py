@@ -10,6 +10,7 @@ from torch_geometric.nn.conv import MessagePassing
 from torch_geometric.utils.num_nodes import maybe_num_nodes
 from torch_scatter import scatter
 
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -108,6 +109,9 @@ class Model(nn.Module):
                     nn.Linear(configs.d_model, 200),
                     nn.ReLU(),
                     nn.Linear(200, configs.n_class))
+        
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def forward(
         self,
@@ -153,6 +157,9 @@ class Model(nn.Module):
         y_mark = y_mark[:, :, 0]
         # END adaptor
 
+        if self.use_divmean:
+            x = self.divmean_layer(x.reshape(B, -1, ENC_IN), "norm", None).reshape(B, self.n_patch, -1, ENC_IN)
+
         if self.configs.task_name in ["short_term_forecast", "long_term_forecast", "imputation"]:
             output = self.forecasting(
                 time_steps_to_predict=y_mark,
@@ -162,11 +169,14 @@ class Model(nn.Module):
             )
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            _ret = {
                 "pred": output[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             output = self.classification(
                 X=x,

@@ -6,6 +6,7 @@ from einops import *
 from torch import Tensor
 
 from layers.HD_TTS.lib.nn.models.hdtts_model import HDTTSModel
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -43,6 +44,11 @@ class Model(nn.Module):
         # Initialize graph learner
         self.graph_learner = GraphLearner(configs.enc_in)
 
+        self.use_norm = bool(configs.use_norm)
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
+
     def forward(
         self, 
         x: Tensor,
@@ -77,6 +83,11 @@ class Model(nn.Module):
                 logger.warning(f"y_class is missing for the model input. This is only reasonable when the model is testing flops!")
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
         
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
+
         u = None
         if (edge_index or edge_weight) is None:
             # We have to dynamically construct graph for input time series
@@ -100,11 +111,17 @@ class Model(nn.Module):
         if self.configs.task_name in ["long_term_forecast", "short_term_forecast", "imputation"]:
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
-                "pred": out[:, -PRED_LEN:, f_dim:, 0],
+            dec_out = out[:, :, :, 0]
+            if self.use_norm:
+                dec_out = self.norm_layer(dec_out, "denorm")
+            _ret = {
+                "pred": dec_out[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError()
 

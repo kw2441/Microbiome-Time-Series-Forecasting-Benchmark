@@ -13,6 +13,7 @@ from torch_geometric.nn.inits import glorot, zeros
 from torch_geometric.utils import degree, softmax
 
 from layers.Ada_MSHyper.Layers import *
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -83,6 +84,10 @@ class Model(nn.Module):
         for i in range(len(self.hyper_num1)):
             self.argg.append(nn.Linear(self.all_size[i], self.pred_len))
         self.chan_tran = nn.Linear(configs.enc_in, configs.enc_in)
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
         self.decoder_classification = nn.Linear(self.channels * (self.seq_len + self.Ms_length + 80), configs.n_classes)
 
@@ -109,14 +114,10 @@ class Model(nn.Module):
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
         # END adaptor
 
-        # normalization
-        mean_enc = x.mean(1, keepdim=True).detach()
-        x = x - mean_enc
-        std_enc = torch.sqrt(
-            torch.var(x, dim=1, keepdim=True, unbiased=False) + 1e-5
-        ).detach()
-        x = x / std_enc
-
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
         adj_matrix = self.multi_adaptive_hypergraph(x)
 
         seq_enc = self.conv_layers(x)
@@ -180,15 +181,19 @@ class Model(nn.Module):
 
             x = x_out + x + x_out_inter
             x = self.Linear_Tran(x).permute(0, 2, 1)
-            x = x * std_enc + mean_enc
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
-                "pred": x[:, -PRED_LEN:, f_dim:], 
-                "true": y[:, :, f_dim:], 
+            if self.use_norm:
+                x = self.norm_layer(x, "denorm")
+            _ret = {
+                "pred": x[:, -PRED_LEN:, f_dim:],
+                "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:],
                 "loss2": result_conloss
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             output = self.decoder_classification(torch.cat([
                 x.permute(0, 2, 1), 

@@ -36,6 +36,50 @@ def MAPE(pred, true):
 def MSPE(pred, true):
     return np.mean(np.square((pred - true) / true))
 
+def BrayCurtis(pred, true, mask=None):
+    if mask is None:
+        mask = np.ones_like(true)
+    numerator   = np.sum(np.abs(pred - true) * mask, axis=-1)   # (N, T)
+    denominator = np.sum((pred + true) * mask, axis=-1)          # (N, T)
+    valid = denominator > 0
+    bc_vals = np.where(valid, numerator / np.where(valid, denominator, 1.0), np.nan)
+    n_nan = int(np.isnan(bc_vals).sum())
+    if n_nan > 0:
+        print(f"[BrayCurtis] {n_nan} NaN time-points (denominator was 0)")
+    return float(np.nanmean(bc_vals))
+
+def Pearson(pred, true, mask=None):
+    """Pearson r computed on all elements of pred and true flattened into 1-D arrays.
+    If a mask is provided, only valid (non-zero) positions are included."""
+    p = pred.ravel()
+    t = true.ravel()
+    if mask is not None:
+        m = mask.astype(bool).ravel()
+        p = p[m]
+        t = t[m]
+    if len(p) < 2 or np.std(p) == 0 or np.std(t) == 0:
+        print("[Pearson] Skipped: fewer than 2 observations or constant signal.")
+        return float('nan')
+    r = np.corrcoef(p, t)[0, 1]
+    return float(r)
+
+def CosineSimilarity(pred, true, mask=None):
+    """Mean cosine similarity per time point."""
+    if mask is None:
+        mask = np.ones_like(true)
+    p = pred * mask
+    t = true * mask
+    dot    = np.sum(p * t, axis=-1)                    # (N, T)
+    norm_p = np.sqrt(np.sum(p**2, axis=-1))             # (N, T)
+    norm_t = np.sqrt(np.sum(t**2, axis=-1))             # (N, T)
+    denom  = norm_p * norm_t
+    valid  = denom > 1e-12
+    cos    = np.where(valid, dot / np.where(valid, denom, 1.0), np.nan)
+    n_nan = int(np.isnan(cos).sum())
+    if n_nan > 0:
+        print(f"[CosineSimilarity] {n_nan} NaN time-points (both vectors were zero)")
+    return float(np.nanmean(cos))
+
 def one_hot(y_):
     y_ = y_.reshape(len(y_))
 
@@ -44,11 +88,15 @@ def one_hot(y_):
     return np.eye(n_values)[np.array(y_, dtype=np.int32)]
 
 def metric(
-    pred: np.ndarray, 
-    y: np.ndarray, 
+    pred: np.ndarray,
+    y: np.ndarray,
     y_mask: np.ndarray = None,
     **kwargs
 ):
+    print(f"[metric] pred: shape={pred.shape}, range=[{pred.min():.4f}, {pred.max():.4f}]")
+    print(f"[metric] y:    shape={y.shape},    range=[{y.min():.4f}, {y.max():.4f}]")
+    if y_mask is not None:
+        print(f"[metric] y_mask: valid={int(y_mask.sum())}/{y_mask.size} ({100*y_mask.mean():.1f}%)")
     mae = MAE(pred, y, y_mask)
     mse = MSE(pred, y, y_mask)
 
@@ -67,8 +115,11 @@ def metric(
 
     # return mae, mse, rmse, mape, mspe, rse, corr
     return {
-        "MAE": mae,
-        "MSE": mse,
+        "MAE":        mae,
+        "MSE":        mse,
+        "BrayCurtis": BrayCurtis(pred, y, y_mask),
+        "Pearson":    Pearson(pred, y, y_mask),
+        "Cosine":     CosineSimilarity(pred, y, y_mask),
         # "MSE_per_sample": mse_per_sample
     }
 

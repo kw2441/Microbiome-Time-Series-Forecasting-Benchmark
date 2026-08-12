@@ -27,7 +27,7 @@ def get_configs(args=None) -> ExpConfigs:
     parser = argparse.ArgumentParser(description='PyOmniTS')
 
     # basic config
-    parser.add_argument('--checkpoints', type=str, default='storage/results/', help='where to save model checkpoints in training. By default, results are organized under storage/results/DATASET_NAME/MODEL_NAME/MODEL_ID/SEQ_LEN_PRED_LEN/Y_md_HM/iter0')
+    parser.add_argument('--checkpoints', type=str, default='storage/results/', help='where to save model checkpoints in training. By default, results are organized under storage/results/DATASET_NAME/MODEL_ID/SEQ_LEN_PRED_LEN/Y_md_HM/iter0')
     parser.add_argument('--is_training', type=int, default=1, help='training or testing')
     parser.add_argument('--model_id', type=str, default='GRU_D', help='By default, model_id is the same as model_name. However, if the model has multiple variants, then model_id will additionally contain more detailed information (backbone name, model size, etc). Unlike model_name, model_id only affects the storage location of experiment results (refer to --checkpoints) and yaml configs, so you can change it to whatever you like (e.g., GRU_D_d_model_512).')
     parser.add_argument('--model_name', type=str, default='GRU_D', help='model name. PyOmniTS will try to construct the model from class Model in models/MODEL_NAME.py')
@@ -37,7 +37,7 @@ def get_configs(args=None) -> ExpConfigs:
     parser.add_argument('--augmentation_ratio', type=int, default=0, help="How many times to augment in regular time series forecasting datasets.")
     parser.add_argument('--collate_fn', type=str, default=None, help='Name of the function as a custom collate_fn for dataloader. By default, datasets without collate_fn defined in data/data_provider/datasets/DATASET_NAME will use the default collate_fn of PyTorch. Refer to data/data_provider/data_factory.py for implementation detail.')
     parser.add_argument('--dataset_file_name', type=str, default=None, help='Some datasets contains more than one files, then this argument may be ignored.')
-    parser.add_argument('--dataset_id', type=str, default='ETTm1', help='By default, dataset_id is the same as dataset_name. However, if the dataset has multiple subsets, then dataset_id will additionally contain dataset_subset_name. Unlike dataset_name, dataset_id only affects the storage location of experiment results (refer to --checkpoints), so you can change it to whatever you like (e.g., ETTm1_batch_size_32).')
+    parser.add_argument('--dataset_id', type=str, default='ETTm1', help='Retained for backward compatibility but no longer used in storage path construction. Storage paths now use dataset_name directly.')
     parser.add_argument('--dataset_name', type=str, default='ETTm1', help='dataset name. PyOmniTS will try to construct the dataset from class Data in data/data_provider/datasets/DATASET_NAME.py')
     parser.add_argument('--dataset_root_path', type=str, default='storage/datasets/ETT-small/', help='root path of the data file')
     parser.add_argument('--dataset_subset_name', type=str, default=None, help='Some datasets may be composed of multiple subsets (e.g., UCR128).')
@@ -49,6 +49,9 @@ def get_configs(args=None) -> ExpConfigs:
     parser.add_argument('--target_variable_name', type=str, default="OT", help='target variable name in regular time series forecasting datasets. Originally named as --target.')
     parser.add_argument('--train_val_loader_drop_last', type=int, default=0, help="By default, train and val loader will not drop the last batch if the number of samples is not sufficient.")
     parser.add_argument('--train_val_loader_shuffle', type=int, default=1, help="By default, train and val loader are shuffled.")
+    parser.add_argument('--use_clr', type=int, default=0, help='Apply centered log ratio transformation to the relative abundance microbiome data. Off by default.')
+    parser.add_argument('--use_divmean', type=int, default=0, help='Divide each feature by its global mean (computed across all data) instead of simplex projection. Off by default.')
+    parser.add_argument('--smoothing_factor', type=int, default=0, help='Moving-average smoothing window (number of time points) applied before normalization. 0 = no smoothing. Matches MC-prediction config.')
 
     # forecasting task
     parser.add_argument('--label_len', type=int, default=0, help='start token length. In other words, the length prepanded to the input of decoder. Only used in some regular time series forecasting models.')
@@ -90,6 +93,10 @@ def get_configs(args=None) -> ExpConfigs:
     parser.add_argument('--save_cache_arrays', type=int, default=0, help='whether to save model output (not input) as cache .npy files during every test iteration, such that the testing can recover from interruption. Designed for extremely slow models like diffusion models.')
     parser.add_argument('--test_all', type=int, default=0, help='By default, we test the model on test set only. Setting this option to 1 will test the model on all samples from train, val, and test sets. Some datasets may not support this option yet.')
     parser.add_argument('--test_dataset_statistics', type=int, default=0, help="Test dataset's statistics. See function Exp_Main.test() in exp/exp_main.py for implementation details.")
+    parser.add_argument('--save_split_arrays', type=int, default=1, help='when 1, also run inference on train and val splits and save predictions alongside test (MC_prediction style)')
+    parser.add_argument('--permute_test_input', type=int, default=0, help='Shuffle temporal order of test input observations for sanity check. Only effective with --is_training 0.')
+    parser.add_argument('--permute_feature_test_input', type=int, default=0, help='Shuffle feature columns of test input (and mask), keeping timestamps, for sanity check. Only effective with --is_training 0.')
+    parser.add_argument('--randomize_test_input', type=int, default=0, help='Shuffle feature columns then rows of test input (keeping timestamps) using original observed values. Only effective with --is_training 0.')
     parser.add_argument('--test_flop', type=int, default=0, help='Test model flops. See utils/tools for implementation details.')
     parser.add_argument('--test_gpu_memory', type=int, default=0, help="Test model's gpu memory usage. See utils/tools for implementation details.")
     parser.add_argument('--test_train_time', type=int, default=0, help="Test model's training time. See utils/tools for implementation details.")
@@ -123,6 +130,7 @@ def get_configs(args=None) -> ExpConfigs:
     parser.add_argument('--patch_stride', type=int, default=12, help='stride when splitting patches. Originally named as --stride.')
     parser.add_argument('--revin', type=int, default=1, help='RevIN; True 1 False 0')
     parser.add_argument('--revin_affine', type=int, default=0, help='RevIN-affine; True 1 False 0. Originally named as --affine.')
+    parser.add_argument('--use_norm', type=int, default=0, help='Instance normalization for IMTS models; True 1 False 0')
     parser.add_argument('--scale_factor', type=int, default=2, help='scale factor for upsample. Only used in some regular time series forecasting models.')
     parser.add_argument('--top_k', type=int, default=5, help='top k selection')
     # Adaptor class
@@ -177,6 +185,21 @@ def get_configs(args=None) -> ExpConfigs:
     parser.add_argument('--timemixer_use_norm', type=int, default=1, help='whether to use normalize; True 1 False 0')
     # tPatchGNN
     parser.add_argument('--tpatchgnn_te_dim', type=int, default=10, help="Number of units for time encoding")
+
+    # MC_prediction specific
+    parser.add_argument('--mc_graph_matrix_path', type=str, default=None,
+                        help='Path to a precomputed .npy adjacency matrix for MC_prediction joint mode')
+    parser.add_argument('--mc_use_timestamps', type=int, default=0,
+                        help='MC_prediction: append x_mark[:,0] as a 2nd input channel (0=off, 1=on)')
+    parser.add_argument('--mc_gcn_order', type=int, default=1,
+                        help='MC_prediction GCN hop order: 1=original [x,Ax], 2=two-hop [x,Ax,A²x] (default: 1)')
+    parser.add_argument('--mc_splits', type=float, nargs=3, default=[0.8, 0.05, 0.15],
+                        metavar=('TRAIN', 'VAL', 'TEST'),
+                        help='MC_Microbiome train/val/test time-step split ratios (default: 0.8 0.05 0.15)')
+    parser.add_argument('--mc_cluster_mode', type=str, default=None,
+                        help='MC_prediction clustering mode: None=individual/joint, "abund"=abundance clustering')
+    parser.add_argument('--n_per_group', type=int, default=5,
+                        help='Taxa per cluster when mc_cluster_mode="abund" (default: 5)')
 
     # Used to be compatible with ipython. Never used
     parser.add_argument("--f", help="a dummy argument to fool ipython", default="1")

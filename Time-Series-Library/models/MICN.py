@@ -164,7 +164,18 @@ class Model(nn.Module):
         # embedding
         zeros = torch.zeros([x_dec.shape[0], self.pred_len, x_dec.shape[2]], device=x_enc.device)
         seasonal_init_dec = torch.cat([seasonal_init_enc[:, -self.seq_len:, :], zeros], dim=1)
-        dec_out = self.dec_embedding(seasonal_init_dec, x_mark_dec)
+
+        # Adjust x_mark_dec to match seasonal_init_dec length if needed
+        if x_mark_dec is not None and x_mark_dec.shape[1] != seasonal_init_dec.shape[1]:
+            # Concatenate temporal marks to match: seq_len + pred_len
+            if x_mark_enc is not None:
+                x_mark_dec_adjusted = torch.cat([x_mark_enc[:, -self.seq_len:, :], x_mark_dec[:, -self.pred_len:, :]], dim=1)
+            else:
+                x_mark_dec_adjusted = x_mark_dec[:, :seasonal_init_dec.shape[1], :]
+        else:
+            x_mark_dec_adjusted = x_mark_dec
+
+        dec_out = self.dec_embedding(seasonal_init_dec, x_mark_dec_adjusted)
         dec_out = self.conv_trans(dec_out)
         dec_out = dec_out[:, -self.pred_len:, :] + trend[:, -self.pred_len:, :]
         return dec_out
@@ -208,7 +219,8 @@ class Model(nn.Module):
     def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
         if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
             dec_out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec)
-            return dec_out[:, -self.pred_len:, :]  # [B, L, D]
+            dec_out = dec_out[:, -self.pred_len:, :]  # [B, L, D]
+            return dec_out
         if self.task_name == 'imputation':
             dec_out = self.imputation(
                 x_enc, x_mark_enc, x_dec, x_mark_dec, mask)

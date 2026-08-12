@@ -9,6 +9,7 @@ from einops import *
 from torch import Tensor
 
 from layers.Raindrop import BackboneRaindrop
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -85,6 +86,10 @@ class Model(nn.Module):
             )
         else:
             raise NotImplementedError()
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def forward(
         self, 
@@ -120,6 +125,11 @@ class Model(nn.Module):
         X = x
         device = X.device
         # END adaptor
+
+        if self.use_norm:
+            X = self.norm_layer(X, "norm", None)
+        if self.use_divmean:
+            X = self.divmean_layer(X, "norm", None)
 
         # representation: (SEQ_LEN, BATCH_SIZE, ENC_IN * d_ob + d_pe)
         # mask: (BATCH_SIZE, SEQ_LEN)
@@ -163,11 +173,16 @@ class Model(nn.Module):
             output = rearrange(self.mlp_forecast(output), "BATCH_SIZE ENC_IN PRED_LEN -> BATCH_SIZE PRED_LEN ENC_IN")
             f_dim = -1 if self.configs.features == 'MS' else 0
             PRED_LEN = y.shape[1]
-            return {
+            if self.use_norm:
+                output = self.norm_layer(output, "denorm")
+            _ret = {
                 "pred": output[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError()
 

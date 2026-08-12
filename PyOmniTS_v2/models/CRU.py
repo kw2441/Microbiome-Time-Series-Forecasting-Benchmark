@@ -26,6 +26,7 @@ from torch import Tensor
 
 from layers.CRU.CRU import CRU
 from layers.CRU.CRUCell import var_activation
+from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -45,11 +46,14 @@ class Model(CRU):
         self.pred_len = configs.pred_len_max_irr or configs.pred_len
 
         super(Model, self).__init__(
-            configs.enc_in, 
+            configs.enc_in,
             configs.d_model, # lsd
-            configs, 
-            True 
+            configs,
+            True
         )
+
+        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
         if configs.task_name == "classification":
             logger.exception("AutoformerMS (Scaleformer) does not support classification task!", stack_info=True)
@@ -80,6 +84,9 @@ class Model(CRU):
             y_mark = repeat(torch.arange(end=y.shape[1], dtype=y.dtype, device=y.device) / y.shape[1], "L -> B L 1", B=y.shape[0])
         if y_mask is None:
             y_mask = torch.ones_like(y, device=y.device, dtype=y.dtype)
+
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", x_mask)
 
         if self.configs.task_name in ["short_term_forecast", "long_term_forecast"]:
             x_padding = torch.zeros_like(y)
@@ -118,11 +125,14 @@ class Model(CRU):
         if self.configs.task_name in ["short_term_forecast", "long_term_forecast", "imputation"]:
             PRED_LEN = y.shape[1]
             f_dim = -1 if self.configs.features == 'MS' else 0
-            return {
+            _ret = {
                 "pred": out_mean[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         else:
             raise NotImplementedError()
 

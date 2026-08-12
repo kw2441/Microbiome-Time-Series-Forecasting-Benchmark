@@ -31,10 +31,12 @@ from utils.metrics import (
 )
 from utils.tools import (
     EarlyStopping,
+    simplex_project_flattened,
     test_gpu_memory,
     test_params_flop,
     test_train_time,
 )
+from layers.RevIN.RevIN import MaskedRevIN
 
 warnings.filterwarnings('ignore')
 
@@ -47,6 +49,92 @@ class Exp_Main(Exp_Basic):
         - self.device
         '''
         super(Exp_Main, self).__init__(configs)
+        if configs.revin and configs.task_name != "classification":
+            self.revin_layer = MaskedRevIN(num_features=configs.enc_in).to(self.device)
+
+    def _simplex_project_outputs(self, outputs: dict) -> dict:
+        """Project outputs['pred'] onto the probability simplex: clamp negatives, L1-normalise."""
+        if "pred" not in outputs:
+            return outputs
+        pred = outputs["pred"]
+        # Some models (e.g. GraFITi, HyperIMTS) emit a flattened (B, N_obs) pred
+        # during train/val where dim=-1 is the observation axis, not the feature
+        # axis. They hand us the observation indices so the projection can be done
+        # per-timestep over channels — and, crucially, *after* RevIN denorm, which
+        # the shape guard below would otherwise skip for them.
+        if "obs_time_indices" in outputs and "obs_channel_indices" in outputs:
+            return self._simplex_project_flattened_outputs(outputs)
+        # L1-normalising over an observation axis would corrupt the training
+        # signal, so only the standard (B, T, C) layout is projected here.
+        if not (pred.ndim == 3 and pred.shape[-1] == self.revin_layer.num_features):
+            return outputs
+        pred = pred.clamp(min=0)
+        row_sums = pred.sum(dim=-1, keepdim=True)
+        num_features = pred.shape[-1]
+        # A timestep whose channels are all non-positive carries no usable
+        # composition; assign it the uniform composition (1/C per channel)
+        # rather than the degenerate all-zero vector (which would not sum to 1).
+        uniform = pred.new_full(pred.shape, 1.0 / num_features)
+        normalized = pred / row_sums.clamp(min=1e-12)
+        pred = torch.where(row_sums > 0, normalized, uniform)
+        return {**outputs, "pred": pred}
+
+    def _simplex_project_flattened_outputs(self, outputs: dict) -> dict:
+        """Denormalize then simplex-project a flattened (B, N_obs) train/val pred.
+
+        GraFITi and HyperIMTS return their predictions as a scattered list of
+        (timestep, channel) observations rather than (B, T, C), so
+        _revin_denorm_outputs' shape guard skips them. Clip-and-renormalise in
+        RevIN space is destructive: the normalized targets are ~zero-mean, so
+        roughly half the entries clamp to 0 with zero gradient and whole timesteps
+        fall through to the constant uniform branch. Undo the normalization per
+        observation first — using the channel index of each observation to gather
+        the right RevIN statistics — so clipping happens in the original
+        non-negative abundance space, exactly as it does for dense models.
+        """
+        pred = outputs["pred"]
+        time_indices = outputs["obs_time_indices"].to(torch.int64)
+        channel_indices = outputs["obs_channel_indices"].to(torch.int64)
+        mask = outputs.get("mask")
+        if mask is None:
+            mask = torch.ones_like(pred)
+
+        use_revin = self.configs.revin and self.configs.task_name != "classification"
+        if use_revin:
+            # RevIN stats are (B, 1, C); gather the per-observation channel's stats
+            mean = self.revin_layer.mean[:, 0, :].gather(1, channel_indices)
+            stdev = self.revin_layer.stdev[:, 0, :].gather(1, channel_indices)
+            pred = pred * stdev + mean
+            if "true" in outputs:
+                # true is the same flattened layout in normalized space; denormalize
+                # it too or the loss would compare abundances against z-scores.
+                outputs = {**outputs, "true": outputs["true"] * stdev + mean}
+
+        pred = simplex_project_flattened(pred, time_indices, mask)
+        return {**outputs, "pred": pred}
+
+    def _revin_norm_batch(self, batch: dict) -> dict:
+        """Normalize batch['x'] (and batch['y']) with experiment-level MaskedRevIN."""
+        x_norm = self.revin_layer(batch["x"], "norm", batch.get("x_mask"))
+        model_batch = {**batch, "x": x_norm}
+        if "y" in batch:
+            model_batch["y"] = self.revin_layer._normalize(batch["y"])
+        return model_batch
+
+    def _revin_denorm_outputs(self, outputs: dict, original_batch: dict) -> dict:
+        """Denormalize outputs['pred'] and restore outputs['true'] to original scale."""
+        if "pred" in outputs:
+            pred = outputs["pred"]
+            # Some models (e.g. GraFITi) return pred in a flattened format (B, N_obs)
+            # during train/val rather than the standard (B, T, C). RevIN stats have
+            # shape (B, 1, C) and can't broadcast against a 2-D or wrong-C tensor.
+            # In that case, pred and true are already in the same normalized space,
+            # so skip denorm and leave them consistent for the loss computation.
+            if pred.ndim == 3 and pred.shape[-1] == self.revin_layer.num_features:
+                outputs["pred"] = self.revin_layer(pred, "denorm")
+                if "true" in outputs and "y" in original_batch:
+                    outputs["true"] = original_batch["y"]
+        return outputs
 
     def _build_model(self) -> Module:
         # dynamically import the desired model class
@@ -192,13 +280,23 @@ class Exp_Main(Exp_Basic):
                     if not self.configs.use_multi_gpu:
                         batch = {k: v.to(self.device) for k, v in batch.items()}
 
+                    use_revin = self.configs.revin and self.configs.task_name != "classification"
+                    model_batch = self._revin_norm_batch(batch) if use_revin else batch
+
                     # some model's forward function return different values in "train", "val", "test", they can use `exp_stage` as argument to distinguish
                     outputs: dict[str, Tensor] = model_train(
-                        **batch,
+                        **model_batch,
                         exp_stage="val",
                         train_stage=train_stage,
                         current_epoch=current_epoch
                     )
+
+                    if use_revin:
+                        outputs = self._revin_denorm_outputs(outputs, batch)
+
+                    # Simplex projection: clip negatives to 0 then L1-normalise
+                    # to sum 1, before the loss.
+                    outputs = self._simplex_project_outputs(outputs)
 
                     loss: Tensor = criterion(
                         **outputs,
@@ -219,7 +317,7 @@ class Exp_Main(Exp_Basic):
 
     def train(self) -> None:
         logger.info('>>>>>>> training start <<<<<<<')
-        path = Path(self.configs.checkpoints) / self.configs.dataset_name / self.configs.dataset_id / self.configs.model_name / self.configs.model_id / f"{self.configs.seq_len}_{self.configs.pred_len}" / self.configs.subfolder_train / f"iter{self.configs.itr_i}"
+        path = self.configs.storage_path()
         if (self.configs.wandb and accelerator.is_main_process) or self.configs.sweep:
             import wandb
 
@@ -272,8 +370,11 @@ class Exp_Main(Exp_Basic):
                         if not self.configs.use_multi_gpu:
                             batch = {k: v.to(self.device) for k, v in batch.items()}
 
+                        use_revin = self.configs.revin and self.configs.task_name != "classification"
+                        model_batch = self._revin_norm_batch(batch) if use_revin else batch
+
                         outputs: dict[str, Tensor] = model_train(
-                            **batch,
+                            **model_batch,
                             exp_stage="train",
                             train_stage=train_stage,
                             current_epoch=epoch
@@ -282,7 +383,14 @@ class Exp_Main(Exp_Basic):
                         # check model's outputs only in the first iteration
                         if i == 0 and epoch == 0:
                             self._check_model_outputs(batch, outputs)
-                        
+
+                        if use_revin:
+                            outputs = self._revin_denorm_outputs(outputs, batch)
+
+                        # Simplex projection: clip negatives to 0 then L1-normalise
+                        # to sum 1, before the loss.
+                        outputs = self._simplex_project_outputs(outputs)
+
                         loss: Tensor = criterion(
                             **outputs,
                             exp_stage="train",
@@ -448,18 +556,22 @@ class Exp_Main(Exp_Basic):
         actual_itrs = 1
         if self.configs.checkpoints_test is None:
             # by default, if checkpoints_test is not given, it tries to load the latest corresponding checkpoint
-            checkpoint_location = Path(self.configs.checkpoints) / self.configs.dataset_name / self.configs.dataset_id / self.configs.model_name / self.configs.model_id / f"{self.configs.seq_len}_{self.configs.pred_len}"
+            checkpoint_location = self.configs.storage_path(with_subfolder=False, with_iter=False)
             try:
-                # first, find the latest one based on timestamp in name
-                child_folders = [(entry.name, entry) for entry in checkpoint_location.iterdir() if entry.is_dir()]
-                if len(child_folders) == 0:
-                    logger.exception(f"No folder under '{checkpoint_location}' matches the model_id '{self.configs.model_id}'.", stack_info=True)
-                    logger.exception(f"Tips: Failed to infer the latest checkpoint folder. Please manually provide the checkpoints_test argument pointing to the folder of checkpoint file")
-                    exit(1)
-                latest_folder: str = sorted(child_folders, key=lambda item: datetime.datetime.strptime(item[0], "%Y_%m%d_%H%M"))[-1][1].name
-                checkpoint_location = checkpoint_location / latest_folder
-                self.configs.subfolder_train = latest_folder
-                # then find the latest iter
+                # If subfolder_train is already set and the directory exists, use it directly.
+                # This handles sweep mode (subfolder = hyperparam string) and post-training test.
+                if self.configs.subfolder_train and (checkpoint_location / self.configs.subfolder_train).exists():
+                    checkpoint_location = checkpoint_location / self.configs.subfolder_train
+                else:
+                    # Fall back to finding the latest folder by timestamp
+                    child_folders = [(entry.name, entry) for entry in checkpoint_location.iterdir() if entry.is_dir()]
+                    if len(child_folders) == 0:
+                        logger.exception(f"No folder under '{checkpoint_location}' matches the model_id '{self.configs.model_id}'.", stack_info=True)
+                        logger.exception(f"Tips: Failed to infer the latest checkpoint folder. Please manually provide the checkpoints_test argument pointing to the folder of checkpoint file")
+                        exit(1)
+                    latest_folder: str = sorted(child_folders, key=lambda item: datetime.datetime.strptime(item[0], "%Y_%m%d_%H%M"))[-1][1].name
+                    checkpoint_location = checkpoint_location / latest_folder
+                    self.configs.subfolder_train = latest_folder
                 actual_itrs = len([entry.name for entry in checkpoint_location.iterdir() if entry.is_dir()])
             except Exception as e:
                 logger.exception(f"{e}", stack_info=True)
@@ -507,7 +619,18 @@ class Exp_Main(Exp_Basic):
                 model_test = model_test.to(self.device)
 
             # create folder for test results
-            subfolder_eval = f'eval_{datetime.datetime.now().strftime("%Y_%m%d_%H%M")}'
+            if self.configs.permute_feature_test_input:
+                permute_prefix = "eval_col_permuted_"
+            elif self.configs.permute_test_input:
+                permute_prefix = "eval_permuted_"
+            elif self.configs.randomize_test_input:
+                permute_prefix = "eval_randomized_"
+            else:
+                permute_prefix = "eval_"
+            # softmax head removed and simplex projection is unconditional; the
+            # tag keeps its shape so existing result parsers still match.
+            config_tag = f'loss{self.configs.loss}_softmax0_simplexproj1'
+            subfolder_eval = f'{permute_prefix}{config_tag}_{datetime.datetime.now().strftime("%Y_%m%d_%H%M")}'
             folder_path = checkpoint_location_itr / subfolder_eval
             folder_path.mkdir(exist_ok=True)
             logger.info(f"Testing results will be saved under {folder_path}")
@@ -562,10 +685,20 @@ class Exp_Main(Exp_Basic):
                     if not self.configs.use_multi_gpu:
                         batch = {k: v.to(self.device) for k, v in batch.items()}
 
+                    use_revin = self.configs.revin and self.configs.task_name != "classification"
+                    model_batch = self._revin_norm_batch(batch) if use_revin else batch
+
                     outputs: dict[str, Tensor] = model_test(
-                        **batch,
+                        **model_batch,
                         exp_stage="test"
                     )
+
+                    if use_revin:
+                        outputs = self._revin_denorm_outputs(outputs, batch)
+
+                    # Simplex projection: clip negatives to 0 then L1-normalise
+                    # to sum 1, before the metrics.
+                    outputs = self._simplex_project_outputs(outputs)
 
                     # check model's outputs only in the first iteration
                     if i == 0 and itr_i == 0:
@@ -641,3 +774,53 @@ class Exp_Main(Exp_Basic):
                 for tensor_name in output_tensor_names:
                     if array_dict[tensor_name] is not None:
                         np.save(folder_path / f"output_{tensor_name}.npy", array_dict[tensor_name])
+
+            # Save train and val predictions for full-trajectory plotting
+            if self.configs.save_arrays and getattr(self.configs, 'save_split_arrays', 0):
+                for split_flag in ['train', 'val']:
+                    # Force drop_last=False so small val sets (< batch_size) are not silently dropped
+                    _orig_drop_last = self.configs.train_val_loader_drop_last
+                    self.configs.train_val_loader_drop_last = 0
+                    _, split_loader = self._get_data(flag=split_flag)
+                    self.configs.train_val_loader_drop_last = _orig_drop_last
+                    split_pred_list, split_y_list, split_id_list, split_mask_list = [], [], [], []
+                    with torch.no_grad():
+                        for batch in tqdm(split_loader, leave=False, desc=f"Collecting {split_flag} preds"):
+                            if not self.configs.use_multi_gpu:
+                                batch = {k: v.to(self.device) for k, v in batch.items()}
+                            use_revin = self.configs.revin and self.configs.task_name != "classification"
+                            model_batch = self._revin_norm_batch(batch) if use_revin else batch
+                            out = model_test(exp_stage="test", **model_batch)
+                            if use_revin and "pred" in out:
+                                out["pred"] = self.revin_layer(out["pred"], "denorm")
+                            # Simplex projection (mirrors the test path).
+                            out = self._simplex_project_outputs(out)
+                            split_pred_list.append(out["pred"].detach().cpu().numpy())
+                            if "y" in batch:
+                                split_y_list.append(batch["y"].detach().cpu().numpy())
+                            if "sample_ID" in batch:
+                                split_id_list.append(batch["sample_ID"].detach().cpu().numpy())
+                            if "x_mask" in batch:
+                                split_mask_list.append(batch["x_mask"].detach().cpu().numpy())
+
+                    split_pred = np.concatenate(split_pred_list, axis=0)
+                    split_y    = np.concatenate(split_y_list,    axis=0) if split_y_list else None
+                    np.save(folder_path / f"output_pred_{split_flag}.npy", split_pred)
+                    if split_y is not None:
+                        np.save(folder_path / f"input_y_{split_flag}.npy", split_y)
+                    if split_id_list:
+                        np.save(folder_path / f"input_sample_ID_{split_flag}.npy",
+                                np.concatenate(split_id_list, axis=0))
+                    if split_mask_list:
+                        np.save(folder_path / f"input_x_mask_{split_flag}.npy",
+                                np.concatenate(split_mask_list, axis=0))
+                    logger.info(f"Saved {split_flag} predictions ({split_pred.shape}) to {folder_path}")
+
+            # Figure generation disabled for the simplex-fix reruns: plotting is pure
+            # overhead here and can be regenerated from the saved arrays afterwards.
+            # if self.configs.save_arrays and accelerator.is_main_process:
+            #     try:
+            #         from visualize_feature_abundance import visualize as _visualize_feature_abundance
+            #         _visualize_feature_abundance(str(folder_path))
+            #     except Exception as e:
+            #         logger.warning(f"Feature abundance visualization failed: {e}")

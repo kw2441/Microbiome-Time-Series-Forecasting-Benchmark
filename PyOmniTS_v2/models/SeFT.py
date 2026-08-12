@@ -20,6 +20,7 @@ from torch.nn import (
 )
 from torch.nn.init import xavier_uniform_
 
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -103,6 +104,10 @@ class Model(nn.Module):
             )
         else:
             raise NotImplementedError()
+        self.use_norm = bool(configs.use_norm) and configs.task_name != "classification"
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
         self.aggreg = aggreg
 
@@ -146,6 +151,10 @@ class Model(nn.Module):
                 logger.warning(f"y_class is missing for the model input. This is only reasonable when the model is testing flops!")
             y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
         src = torch.cat([x, x_mask], dim=-1).permute(1, 0, 2)
         static = None
         times = x_mark[:, :, :1].permute(1, 0, 2)
@@ -209,11 +218,16 @@ class Model(nn.Module):
                 self.mlp(output),
                 "B N L -> B L N"
             )
-            return {
+            if self.use_norm:
+                output = self.norm_layer(output, "denorm")
+            _ret = {
                 "pred": output[:, -PRED_LEN:, f_dim:],
                 "true": y[:, :, f_dim:],
                 "mask": y_mask[:, :, f_dim:]
             }
+            if self.use_divmean:
+                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+            return _ret
         elif self.configs.task_name == "classification":
             return {
                 "pred_class": self.decoder_classification(output.view(BATCH_SIZE, -1)),

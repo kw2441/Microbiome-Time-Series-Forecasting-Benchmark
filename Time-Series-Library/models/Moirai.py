@@ -1,5 +1,6 @@
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import nn
 from layers.Transformer_EncDec import Encoder, EncoderLayer
 from layers.SelfAttention_Family import FullAttention, AttentionLayer
@@ -25,20 +26,20 @@ class Model(nn.Module):
             target_dim=1,
             feat_dynamic_real_dim=0,
             past_feat_dynamic_real_dim=0,
-        ).to('cuda')
+        ).to('cuda' if torch.cuda.is_available() else 'cpu')
 
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
 
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
+        x_enc = torch.nan_to_num(x_enc, nan=0.0)
         outputs = []
         for i in range(x_enc.shape[-1]):
             output = self.model.predict(x_enc[...,i].cpu().numpy())
             output = np.mean(output, axis=1)
             outputs.append(torch.Tensor(output).to(x_enc.device))
         dec_out = torch.stack(outputs, dim=-1)
-
         return dec_out
 
     def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):

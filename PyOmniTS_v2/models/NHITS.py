@@ -22,6 +22,7 @@ from einops import *
 from torch import Tensor
 from torch.nn.utils import weight_norm
 
+from layers.RevIN.RevIN import MaskedDivMean, MaskedRevIN
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -80,6 +81,11 @@ class Model(nn.Module):
                                    shared_weights=shared_weights,
                                    initialization=initialization)
         self.blocks = t.nn.ModuleList(blocks)
+
+        self.use_norm = bool(configs.use_norm)
+        self.norm_layer = MaskedRevIN(num_features=configs.enc_in)
+        self.divmean_layer = MaskedDivMean(num_features=self.norm_layer.num_features)
+        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
     def create_stack(self, stack_types, n_blocks,
                      n_time_in, n_time_out,
@@ -178,6 +184,11 @@ class Model(nn.Module):
         return_decomposition = False
         # END adaptor
 
+        if self.use_norm:
+            x = self.norm_layer(x, "norm", None)
+        if self.use_divmean:
+            x = self.divmean_layer(x, "norm", None)
+
         # insample
         insample_y = x.permute([0, 2, 1]).reshape([-1, self.n_time_in])
         insample_x_t = x_mark.permute([0, 2, 1]).reshape([-1, self.n_time_in])
@@ -209,11 +220,16 @@ class Model(nn.Module):
                 forecast = forecast.view([x_dec.shape[0], -1, self.n_time_out]).permute([0, 2, 1])
                 f_dim = -1 if self.configs.features == 'MS' else 0
                 PRED_LEN = y.shape[1]
-                return {
+                if self.use_norm:
+                    forecast = self.norm_layer(forecast, "denorm")
+                _ret = {
                     "pred": forecast[:, -PRED_LEN:, f_dim:],
                     "true": y[:, :, f_dim:],
                     "mask": y_mask[:, :, f_dim:],
                 }
+                if self.use_divmean:
+                    _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
+                return _ret
             else:
                 raise NotImplementedError()
 
