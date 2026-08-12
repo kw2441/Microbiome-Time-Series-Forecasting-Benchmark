@@ -1,0 +1,15 @@
+# Datasets are not distributed with this repository.
+Data/
+
+# Run outputs: training runs, checkpoints, SLURM logs, derived analysis artefacts.
+storage/
+storage_cache/
+storage_smoke/
+analysis_results/
+scripts/**/logs/
+*.out
+*.err
+
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
