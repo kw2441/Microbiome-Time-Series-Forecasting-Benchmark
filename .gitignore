@@ -10,6 +10,14 @@ scripts/**/logs/
 *.out
 *.err
 
+# Per-task metric logs appended by the experiment loops (result_zero_shot_forecast.txt,
+# result_long_term_forecast.txt, ...). These are run output, not code: they grow with
+# every sweep and would conflict on every merge. Matched by pattern rather than by name
+# so a newly added task cannot silently start publishing its numbers -- which is how
+# result_zero_shot_forecast.txt came to be tracked, the upstream .gitignore having
+# listed only the two task names that existed when it was written.
+result_*.txt
+
 __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
