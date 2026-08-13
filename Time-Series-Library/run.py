@@ -157,9 +157,12 @@ if __name__ == '__main__':
     parser.add_argument('--decomp_method', type=str, default='moving_avg',
                         help='method of series decompsition, only support moving_avg or dft_decomp')
     parser.add_argument('--impute', type=str, default='forward_fill',
-                        choices=['forward_fill', 'backward_fill', 'zero_fill'],
+                        choices=['forward_fill', 'backward_fill', 'zero_fill', 'mean_fill'],
                         help='how NaN rows in the micro datasets are filled, in data space, '
-                             'before the model sees them; this is the only place missingness is handled')
+                             'before the model sees them; this is the only place missingness is handled. '
+                             'mean_fill is window-local: each unobserved row of an input window is filled '
+                             'with the mean of that window\'s observed rows, so the fill value changes '
+                             'from window to window; the other three are decided once per series')
     parser.add_argument('--revin', type=int, default=1,
                         help='canonical RevIN (layers/StandardNorm.Normalize) at experiment level, '
                              'applied identically to every model; 0=off 1=on')

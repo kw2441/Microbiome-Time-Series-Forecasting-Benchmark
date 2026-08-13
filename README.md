@@ -44,9 +44,26 @@ Ported from the `MaskedRevIN` in
 tensor because its downstream layers re-mask them, whereas the regular-grid models
 here cannot, so those positions are re-zeroed instead.
 
-**Naming.** Result directories and `model_id`s carry a variant suffix — `_revin0` (no
-normalisation), `_revin1` (canonical RevIN), `_mrevin1` (mask-aware RevIN). `_norm1`
-is a legacy spelling of `_revin1` and is still accepted on read.
+**Window-local mean fill (`--impute mean_fill`).** Mask-aware RevIN makes the fill
+irrelevant for *trained* models, but the zero-shot arm has no such escape: Chronos 2
+and Moirai run no RevIN and no training, so whatever fills a gap is read as signal.
+`mean_fill` fills each unobserved row of an input window with the mean of *that
+window's* observed rows — recomputed per window, not once per series, so the same
+missing timepoint is filled differently depending on the window it is seen from.
+Because the observed rows are compositional, their mean is too: the fill stays on the
+simplex, where `zero_fill` would pull it toward the origin and `forward_fill` would
+invent a flat run that looks like real signal. Asserted in
+`Time-Series-Library/tests/test_mean_fill.py`.
+
+Note that EastSound is 3% missing and all of its gaps fall outside the test split, so
+its test metrics are identical across every fill — the fill comparison is informative
+on Limony, MovingQiita and SPOT.
+
+**Naming.** Result directories and `model_id`s carry a fill token — `ffill`, `zfill`
+or `mfill` — and a variant suffix — `_revin0` (no normalisation), `_revin1` (canonical
+RevIN), `_mrevin1` (mask-aware RevIN). `_norm1` is a legacy spelling of `_revin1` and
+is still accepted on read. Zero-shot scripts carry **no** variant suffix, because
+those models run no RevIN and the tag would name a variant that cannot apply.
 
 ## Reproducing
 

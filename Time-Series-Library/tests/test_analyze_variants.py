@@ -50,10 +50,11 @@ def test_variants_land_in_separate_panels():
 
     assert 'Chrismas_Genus_ffill_revin1' in names, names
     assert 'Chrismas_Genus_ffill_mrevin1' in names, names
-    # mrevin1 is fill-agnostic, so it is duplicated into both fill panels
+    # mrevin1 is fill-agnostic, so it is duplicated into every fill panel
     assert 'Chrismas_Genus_zfill_mrevin1' in names, names
-    # and crucially the two arms did not collide: both values survive
-    assert len(out) == 3, out[['dataset_name', 'mean']].to_string()
+    # and crucially the two arms did not collide: both values survive.
+    # 1 revin1 row (already fill-tagged ffill) + 1 mrevin1 row per fill panel.
+    assert len(out) == 1 + len(ar._FILLS), out[['dataset_name', 'mean']].to_string()
     vals = dict(zip(out['dataset_name'], out['mean']))
     assert vals['Chrismas_Genus_ffill_revin1'] == 1.0
     assert vals['Chrismas_Genus_ffill_mrevin1'] == 2.0

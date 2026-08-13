@@ -1044,12 +1044,24 @@ _SPOT_COMMUNITIES = [
 ]
 
 
+# Every fill arm that gets its own panel. Fill-agnostic rows (baselines, _mrevin1)
+# are duplicated across all of them. 'mfill' is the zero-shot-only window-local
+# mean fill (--impute mean_fill); only Chronos2/Moirai are run under it, so its
+# panel shows those two against the fill-agnostic rows.
+_FILLS = ('ffill', 'zfill', 'mfill')
+
+
 def _detect_fill(name):
-    """Return 'ffill', 'zfill', or None (fill-agnostic) for a dataset name."""
-    if 'ffill' in name:
-        return 'ffill'
-    if 'zfill' in name:
-        return 'zfill'
+    """Return 'ffill', 'zfill', 'mfill', or None (fill-agnostic) for a dataset name.
+
+    'mfill' must be recognised, not left to fall through to None: an unrecognised
+    fill is treated as fill-agnostic and duplicated into every other fill panel,
+    where drop_duplicates in _canonicalize_datasets would let it displace the real
+    ffill/zfill rows and corrupt those figures.
+    """
+    for fill in _FILLS:
+        if fill in name:
+            return fill
     return None
 
 
@@ -1153,7 +1165,7 @@ def _canonicalize_datasets(df):
         if row['model_name'] in _BASELINE_NAMES or \
                 classify_method_type(row['model_name']) == 'zero-shot':
             variant = None
-        fills = [fill] if fill is not None else ['ffill', 'zfill']
+        fills = [fill] if fill is not None else list(_FILLS)
         variants = [variant] if variant is not None else list(_VARIANTS)
         for f in fills:
             for v in variants:

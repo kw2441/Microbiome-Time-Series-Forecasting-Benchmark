@@ -104,6 +104,33 @@ def zero_impute(data):
     return np.nan_to_num(data.copy().astype(float), nan=0.0)
 
 
+def mean_impute(data):
+    """Fill each NaN row with the column-wise mean of the observed rows.
+
+    Series-level *base* fill for ``--impute mean_fill``. The value that actually
+    reaches the model is the **window**-local mean, written per sampled window by
+    ``_DatasetMicroBase._window_mean_fill``; this pass only guarantees the series
+    is dense (``_assert_dense_windows`` requires that) and leaves any consumer
+    that reads ``data_x`` / ``data_y`` outside the window path with a sane value
+    rather than a NaN.
+
+    Applied on the abundance scale, before any CLR transform, exactly like the
+    forward/backward/zero-fill arms. The mean of observed compositional rows is
+    itself a composition (a convex combination of rows that each sum to 1), so
+    the fill stays on the simplex.
+    """
+    data_copy = data.copy().astype(float)
+    nan_rows = np.isnan(data_copy).any(axis=1)
+    if not nan_rows.any():
+        return data_copy
+    if nan_rows.all():
+        # No observation to average; nothing sensible to fill with. Zero it and let
+        # _assert_dense_windows speak up if such a series is ever actually sampled.
+        return np.nan_to_num(data_copy, nan=0.0)
+    data_copy[nan_rows] = data_copy[~nan_rows].mean(axis=0)
+    return data_copy
+
+
 def compute_route_b_windows(valid_indices, n_total, seq_len, pred_len):
     """Authoritative Route B windowing — single source of truth.
 
@@ -233,6 +260,40 @@ class _DatasetMicroBase(Dataset):
                     f'must be dense before it reaches the model.'
                 )
 
+    def _window_mean_fill(self, seq_x, seq_y, s_begin):
+        """``--impute mean_fill``: fill a window's unobserved rows with its own mean.
+
+        The mean is taken column-wise over the OBSERVED rows of *this input window*
+        only (``row_mask == 1``) and written into every unobserved row of the same
+        window. That makes the fill window-local: unlike forward/backward/zero fill,
+        which are decided once for the whole series, each sampled window carries a
+        fill value computed from the ``seq_len`` rows the model is about to see.
+
+        Reading the observed rows straight off the already-imputed ``data_x`` is
+        exact, not an approximation: every fill in this module only ever rewrites
+        rows that were entirely NaN (missingness is all-or-nothing per row), and CLR
+        is row-wise, so an observed row holds the same values under every arm.
+
+        seq_y's label half is the last ``label_len`` rows of the same window, so it
+        takes the same window mean. Its prediction half is left alone -- Route B
+        targets are observed rows by construction, so nothing there is imputed.
+
+        Called after the seq_x/seq_y slices are built; returns filled copies.
+        """
+        obs = self.row_mask[s_begin:s_begin + self.seq_len, 0].astype(bool)
+        # A Route B window is anchored on an observed row, so obs.any() always holds;
+        # the guard costs nothing and keeps this honest if the anchoring ever changes.
+        if obs.all() or not obs.any():
+            return seq_x, seq_y
+        window_mean = seq_x[obs].mean(axis=0)
+        seq_x = seq_x.copy()
+        seq_x[~obs] = window_mean
+        if self.label_len > 0:
+            seq_y = seq_y.copy()
+            label_obs = obs[self.seq_len - self.label_len:]
+            seq_y[:self.label_len][~label_obs] = window_mean
+        return seq_x, seq_y
+
     def __len__(self):
         return len(self.window_starts)
 
@@ -339,6 +400,10 @@ class Dataset_EastSound(_DatasetMicroBase):
             data_np = backward_impute(data_np)
         elif self.impute == 'zero_fill':
             data_np = zero_impute(data_np)
+        elif self.impute == 'mean_fill':
+            # Base fill only; __getitem__ overwrites each window's unobserved rows
+            # with that window's own observed mean (see _window_mean_fill).
+            data_np = mean_impute(data_np)
 
         # Apply CLR transformation if requested
         if self.use_clr:
@@ -429,6 +494,9 @@ class Dataset_EastSound(_DatasetMicroBase):
         # 5th element: (seq_len, 1) observed-row mask, consumed by --mask_revin.
         # Stock TSLib loaders still return 4-tuples; the exp loop unpacks batch[:4].
         seq_x_mask = self.row_mask[s_begin:s_end]
+
+        if self.impute == 'mean_fill':
+            seq_x, seq_y = self._window_mean_fill(seq_x, seq_y, s_begin)
 
         return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
 
@@ -536,6 +604,10 @@ class Dataset_SPOT(_DatasetMicroBase):
             data_np = backward_impute(data_np)
         elif self.impute == 'zero_fill':
             data_np = zero_impute(data_np)
+        elif self.impute == 'mean_fill':
+            # Base fill only; __getitem__ overwrites each window's unobserved rows
+            # with that window's own observed mean (see _window_mean_fill).
+            data_np = mean_impute(data_np)
 
         # Apply CLR transformation if requested
         if self.use_clr:
@@ -615,6 +687,9 @@ class Dataset_SPOT(_DatasetMicroBase):
         # 5th element: (seq_len, 1) observed-row mask, consumed by --mask_revin.
         # Stock TSLib loaders still return 4-tuples; the exp loop unpacks batch[:4].
         seq_x_mask = self.row_mask[s_begin:s_end]
+
+        if self.impute == 'mean_fill':
+            seq_x, seq_y = self._window_mean_fill(seq_x, seq_y, s_begin)
 
         return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
 
@@ -720,6 +795,10 @@ class Dataset_Limony(_DatasetMicroBase):
             data_np = backward_impute(data_np)
         elif self.impute == 'zero_fill':
             data_np = zero_impute(data_np)
+        elif self.impute == 'mean_fill':
+            # Base fill only; __getitem__ overwrites each window's unobserved rows
+            # with that window's own observed mean (see _window_mean_fill).
+            data_np = mean_impute(data_np)
 
         # Apply CLR transformation if requested
         if self.use_clr:
@@ -799,6 +878,9 @@ class Dataset_Limony(_DatasetMicroBase):
         # 5th element: (seq_len, 1) observed-row mask, consumed by --mask_revin.
         # Stock TSLib loaders still return 4-tuples; the exp loop unpacks batch[:4].
         seq_x_mask = self.row_mask[s_begin:s_end]
+
+        if self.impute == 'mean_fill':
+            seq_x, seq_y = self._window_mean_fill(seq_x, seq_y, s_begin)
 
         return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
 
@@ -894,6 +976,10 @@ class Dataset_MovingQiita(_DatasetMicroBase):
             data_np = backward_impute(data_np)
         elif self.impute == 'zero_fill':
             data_np = zero_impute(data_np)
+        elif self.impute == 'mean_fill':
+            # Base fill only; __getitem__ overwrites each window's unobserved rows
+            # with that window's own observed mean (see _window_mean_fill).
+            data_np = mean_impute(data_np)
 
         if self.use_clr:
             data = clr_transform(data_np)
@@ -969,6 +1055,9 @@ class Dataset_MovingQiita(_DatasetMicroBase):
         # Stock TSLib loaders still return 4-tuples; the exp loop unpacks batch[:4].
         seq_x_mask = self.row_mask[s_begin:s_end]
 
+        if self.impute == 'mean_fill':
+            seq_x, seq_y = self._window_mean_fill(seq_x, seq_y, s_begin)
+
         return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
 
     def __len__(self):
@@ -1001,7 +1090,8 @@ class Dataset_MC_Microbiome(_DatasetMicroBase):
         root_path:  directory containing mts_preprocessed.csv
         data_path:  filename of the padded CSV (default 'mts_preprocessed.csv')
         use_clr:    apply CLR transform after simplex projection
-        impute:     imputation method: 'forward_fill', 'backward_fill', or 'zero_fill'
+        impute:     imputation method: 'forward_fill', 'backward_fill', 'zero_fill'
+                    or 'mean_fill' (window-local; see _window_mean_fill)
     """
     def __init__(self, args, root_path, flag='train', size=None,
                  features='M', data_path='mts_preprocessed.csv',
@@ -1068,6 +1158,10 @@ class Dataset_MC_Microbiome(_DatasetMicroBase):
             data_np = backward_impute(data_np)
         elif self.impute == 'zero_fill':
             data_np = zero_impute(data_np)
+        elif self.impute == 'mean_fill':
+            # Base fill only; __getitem__ overwrites each window's unobserved rows
+            # with that window's own observed mean (see _window_mean_fill).
+            data_np = mean_impute(data_np)
 
         # Apply CLR transformation if requested
         if self.use_clr:
@@ -1144,6 +1238,9 @@ class Dataset_MC_Microbiome(_DatasetMicroBase):
         # 5th element: (seq_len, 1) observed-row mask, consumed by --mask_revin.
         # Stock TSLib loaders still return 4-tuples; the exp loop unpacks batch[:4].
         seq_x_mask = self.row_mask[s_begin:s_end]
+
+        if self.impute == 'mean_fill':
+            seq_x, seq_y = self._window_mean_fill(seq_x, seq_y, s_begin)
 
         return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
 
