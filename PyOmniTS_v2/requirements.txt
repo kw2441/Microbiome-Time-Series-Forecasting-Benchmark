@@ -3,6 +3,8 @@ tqdm
 ptflops # for --test_flop
 accelerate # parallel training
 coloredlogs # logging
+statsmodels # ARMA baseline (compute_arma.py)
+joblib # ARMA baseline: parallel fitting across taxa
 
 # optional
 wandb # logging
