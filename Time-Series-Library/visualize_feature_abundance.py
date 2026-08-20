@@ -53,7 +53,7 @@ _DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
 # Mirrors DATASET_DIRS in scripts/microbiome/generate_scripts.py.
 # ---------------------------------------------------------------------------
 
-BASE_DATA = "' + _DATA_ROOT + '/"
+BASE_DATA = _DATA_ROOT
 
 DATASET_CSV_MAP = {
     "EastSound": (
@@ -126,7 +126,7 @@ DATASET_CSV_MAP = {
     ),
     # MC_Microbiome
     "MC_Microbiome": (
-        "' + _BENCHMARK_ROOT + '/MC-prediction/results/data_reformatted",
+        os.path.join(_BENCHMARK_ROOT, "MC-prediction/results/data_reformatted"),
         "mts_preprocessed.csv",
     ),
 }
