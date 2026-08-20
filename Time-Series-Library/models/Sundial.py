@@ -43,6 +43,30 @@ if hasattr(transformers, 'cache_utils'):
         DynamicCache.seen_tokens = seen_tokens_property
 
 class Model(nn.Module):
+    """Sundial zero-shot forecaster.
+
+    Sundial is a *continuous* flow-matching forecaster, not a token LM: its
+    ``forward`` returns ``flow_loss.sample(hidden_states, num_samples)`` in the
+    ``logits`` field. Taking an ``argmax`` over that is meaningless.
+
+    We drive ``forward`` directly rather than ``generate()``. Two reasons:
+
+    1. ``config.output_token_lens == [720]`` means one forward pass emits the whole
+       horizon at once, so no autoregressive loop is needed for pred_len <= 720.
+    2. Sundial's ``TSGenerationMixin`` overrides ``_greedy_search``, which
+       transformers removed (4.57.3 has no such method and dispatches to
+       ``_sample`` instead). So ``generate()`` would bypass Sundial's own TS
+       decoding loop and run token-sampling semantics against continuous output.
+
+    Passing ``use_cache=False`` also keeps us off every ``DynamicCache`` code path
+    in the remote model, so the compatibility shim above is not load-bearing here.
+
+    Sundial cannot consume NaN: ``SundialPatchEmbedding.forward`` builds its mask as
+    ``torch.ones_like(x)`` without ever checking ``isnan``, and ``revin`` would take
+    ``mean``/``std`` over NaN. Input is therefore always filled, even under
+    ``--impute none``.
+    """
+
     def __init__(self, configs):
         """
         patch_len: int, patch len for patch_embedding
@@ -53,64 +77,59 @@ class Model(nn.Module):
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
+        # Sundial is probabilistic; upstream's example uses 20 sample paths.
+        self.num_samples = getattr(configs, 'zs_num_samples', 20)
+
+        # One forward pass emits at most config.output_token_lens[0] (720) steps.
+        # Upstream's loop would roll further by feeding back the sample median; this
+        # single-pass wrapper cannot, so refuse rather than silently return a short
+        # horizon. Never hit by this benchmark (pred_len is 3/5/10).
+        max_single_pass = self.model.config.output_token_lens[0]
+        if self.pred_len > max_single_pass:
+            raise ValueError(
+                f'Sundial wrapper does a single forward pass, which emits at most '
+                f'{max_single_pass} steps, but pred_len={self.pred_len}. Longer '
+                f'horizons need the autoregressive roll-out in '
+                f'TSGenerationMixin._greedy_search, which transformers '
+                f'{__import__("transformers").__version__} no longer dispatches to.')
 
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
-        # Sundial has critical position_ids bugs with certain sequence lengths
-        # Use direct model forward pass instead of generate to avoid position_ids issues
-        outputs = []
         B, L, C = x_enc.shape
 
-        for i in range(C):
-            x_channel = x_enc[..., i]  # Shape: [B, L]
+        # (B, L, C) -> (B*C, L), one independent series per row. A bare
+        # reshape((B*C, L)) would braid the channels together. forward() requires a
+        # 2-D [batch, seq_len] input.
+        series = x_enc.permute(0, 2, 1).reshape(B * C, L)
+        series = torch.nan_to_num(series, nan=0.0)
 
-            try:
-                # Attempt 1: Use model's forward pass with direct autoregressive generation
-                # This bypasses the buggy position_ids logic in the generate method
-                batch_outputs = []
+        # Instance-normalise here rather than via forward(revin=True): that path
+        # de-normalises with (B*C, 1) statistics against (B*C, num_samples, horizon)
+        # predictions and raises a broadcast error for num_samples > 1. Upstream's
+        # TSGenerationMixin.generate hits the same issue and so does its own revin --
+        # this mirrors it exactly, including the `+ 1e-5` rather than forward()'s
+        # `where(stdev > 1e-2, stdev, 1.0)`, which would leave compositional
+        # abundances (~1e-4) essentially unnormalised.
+        means = series.mean(dim=-1, keepdim=True)
+        stdev = series.std(dim=-1, keepdim=True, unbiased=False) + 1e-5
+        normed = (series - means) / stdev
 
-                for b in range(B):
-                    x_single = x_channel[b:b+1]  # [1, L]
+        with torch.no_grad():
+            out = self.model(
+                input_ids=normed,
+                max_output_length=self.pred_len,
+                revin=False,         # handled above, over the sample axis
+                num_samples=self.num_samples,
+                use_cache=False,     # single pass; keeps us off the DynamicCache paths
+                return_dict=True,
+            )
 
-                    # Use the model's forward method directly for prediction
-                    # Start with the input sequence and autoregressively generate
-                    current_seq = x_single.clone()
+        # `logits` holds continuous flow-matching samples, not a vocabulary
+        # distribution: (B*C, num_samples, horizon).
+        pred = out.logits[..., :self.pred_len]
+        pred = pred * stdev.unsqueeze(1) + means.unsqueeze(1)
+        pred = pred.mean(dim=1)                              # (B*C, pred_len)
 
-                    for _ in range(self.pred_len):
-                        # Forward pass to get logits for next token
-                        with torch.no_grad():
-                            try:
-                                model_output = self.model(current_seq, return_dict=True)
-                                next_token_logits = model_output.logits[:, -1, :]  # [1, vocab_size]
-
-                                # Sample or take argmax
-                                next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)  # [1, 1]
-
-                                # Append to sequence
-                                current_seq = torch.cat([current_seq, next_token], dim=1)
-                            except Exception as inner_e:
-                                # If forward also fails, use mean prediction as fallback
-                                print(f"Warning: Sundial forward failed for channel {i}, batch {b}: {str(inner_e)}")
-                                # Use mean of input as prediction
-                                next_token = x_single.mean(dim=1, keepdim=True)
-                                current_seq = torch.cat([current_seq, next_token], dim=1)
-
-                    # Extract the predicted tokens
-                    predictions = current_seq[:, -self.pred_len:]  # [1, pred_len]
-                    batch_outputs.append(predictions)
-
-                output = torch.cat(batch_outputs, dim=0)  # [B, pred_len]
-                outputs.append(output)
-
-            except Exception as e:
-                # Ultimate fallback: return zeros (or mean of input)
-                print(f"Warning: Sundial completely failed for channel {i}: {str(e)}")
-                print(f"Using mean-based prediction as fallback")
-                # Use per-sample mean as prediction
-                channel_means = x_channel.mean(dim=1, keepdim=True)  # [B, 1]
-                output = channel_means.repeat(1, self.pred_len)  # [B, pred_len]
-                outputs.append(output)
-
-        dec_out = torch.stack(outputs, dim=-1)  # [B, pred_len, C]
+        dec_out = pred.reshape(B, C, self.pred_len).permute(0, 2, 1).to(x_enc.device)
         return dec_out
 
     def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
