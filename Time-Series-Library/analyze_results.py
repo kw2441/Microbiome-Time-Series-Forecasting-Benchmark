@@ -1,6 +1,8 @@
 import os
 import re
+import sys
 import json
+import yaml
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -10,14 +12,10 @@ from collections import defaultdict
 from utils.simplex import simplex_project_np, simplex_project_observations
 import matplotlib.patches as mpatches
 
-import os
-
 # Site paths come from the environment so the code is not tied to one cluster.
 #   BENCHMARK_ROOT -- directory containing Time-Series-Library/ and PyOmniTS_v2/
-#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
-_DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
 
 # --- Model category and display name mappings ---
 MODEL_CATEGORIES = {
@@ -59,6 +57,14 @@ CATEGORY_COLORS = {
 
 MODEL_DISPLAY_NAMES = {
     'Nonstationary_Transformer': 'Stationary',
+    # The run directories carry the launcher's names, which record the version for
+    # one foundation model and not the other: the checkpoints are amazon/chronos-2
+    # and Salesforce/moirai-2.0-R-small, so both are version 2.  Labelling them
+    # 'Chronos2' and 'Moirai' made the pair look like different generations.  These
+    # two entries match common.MLAB in paper_figures/figures_codes, so the benchmark
+    # figures and the manuscript figures name them identically.
+    'Chronos2': 'Chronos-2',
+    'Moirai': 'Moirai-2',
 }
 
 # ── colour constants ─────────────────────────────────────────────────────────
@@ -140,7 +146,7 @@ def classify_method_type(model_name):
     """
     zero_shot_models = [
         'TimesFM', 'Moirai', 'Chronos', 'Chronos2', 'MOMENT', 'UniTS',
-        'ForecastPFN', 'Lag-Llama', 'GPTSF', 'TiRex', 'Timer'
+        'ForecastPFN', 'Lag-Llama', 'GPTSF', 'TiRex', 'Timer', 'Sundial'
     ]
 
     for zsm in zero_shot_models:
@@ -358,38 +364,99 @@ def _forward_fill(data):
     return out
 
 
-def _seasonal_naive_forecast(input_x, x_mask, pred_shape):
+# ---------------------------------------------------------------------------
+# SeasonalNaive
+#
+# All naive baselines are computed from the PyOmniTS test arrays, using PyOmniTS'
+# own implementation.  Nothing is re-implemented here: a second copy is exactly
+# how the two pipelines drifted to different SeasonalNaive definitions before.
+# ---------------------------------------------------------------------------
+
+_PYOMNITS_DIR = os.path.join(_BENCHMARK_ROOT, 'PyOmniTS_v2')
+_PYOMNITS_SN = None
+
+# Excluded from the analysis entirely.  Neither has a seasonal period defined
+# (see _SEASONAL_PERIOD_DAYS in PyOmniTS' compute_baselines.py), so SeasonalNaive
+# silently degenerated to the plain naive forecast for them -- a baseline that was
+# not the baseline it was labelled as.  Re-admitting them requires defining a
+# period and a _RAW_SPEC entry there first.
+_EXCLUDE_DATASET_FAMILIES = {'Chrismas', 'MC_Microbiome'}
+_EXCLUDE_DATASET_PREFIXES = ('Chrismas', 'MC_Microbiome')
+
+
+def _load_pyomnits_seasonal_naive():
+    """Import PyOmniTS' compute_baselines with PyOmniTS' own `utils` visible.
+
+    Both repos ship a top-level `utils`, and path order alone cannot pick the
+    right one: PyOmniTS' is a namespace package (no __init__.py) while TSL's is a
+    regular package, and a regular package always wins the path scan.  So the
+    `utils` entries are swapped out of sys.modules and a stand-in package pinned
+    to PyOmniTS' utils directory is installed for the duration of the import,
+    after which TSL's are put back.
     """
-    SeasonalNaive: predict by repeating the last pred_len actually-observed values
-    from the input window in chronological order, simplex-normalised per timestep.
+    global _PYOMNITS_SN
+    if _PYOMNITS_SN is not None:
+        return _PYOMNITS_SN
 
-    input_x : (N, seq_len, F)
-    x_mask  : (N, seq_len, F) bool or None  — True = observed
-    pred_shape : tuple with pred_shape[1] = pred_len
-    Returns (N, pred_len, F)
+    import types
+    import importlib.util
+
+    def _utils_keys():
+        return [k for k in sys.modules if k == 'utils' or k.startswith('utils.')]
+
+    saved = {k: sys.modules[k] for k in _utils_keys()}
+    for k in saved:
+        del sys.modules[k]
+    old_path = list(sys.path)
+    try:
+        sys.path.insert(0, _PYOMNITS_DIR)
+        shim = types.ModuleType('utils')
+        shim.__path__ = [os.path.join(_PYOMNITS_DIR, 'utils')]
+        sys.modules['utils'] = shim
+        spec = importlib.util.spec_from_file_location(
+            'pyomnits_compute_baselines',
+            os.path.join(_PYOMNITS_DIR, 'compute_baselines.py'))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules['pyomnits_compute_baselines'] = mod
+        spec.loader.exec_module(mod)
+        _PYOMNITS_SN = mod._seasonal_naive_forecast
+    finally:
+        sys.path[:] = old_path
+        for k in _utils_keys():
+            del sys.modules[k]
+        sys.modules.update(saved)
+    return _PYOMNITS_SN
+
+
+def _pyomnits_seasonal_naive(input_x, x_mask, pred_shape, iter_dir, tsl_dataset):
+    """SeasonalNaive on PyOmniTS arrays, delegated to PyOmniTS' own implementation.
+
+    Importing rather than re-implementing is what keeps these rows numerically
+    identical to the PyOmniTS analysis summary; a local copy is exactly how the
+    two pipelines drifted apart before.
     """
-    n_samples, seq_len, n_features = input_x.shape
-    pred_len = pred_shape[1]
-    pred = np.empty((n_samples, pred_len, n_features))
+    _sn = _load_pyomnits_seasonal_naive()
 
-    for i in range(n_samples):
-        if x_mask is not None:
-            row_obs = x_mask[i].any(axis=-1)
-            obs_idx = np.where(row_obs)[0]
-        else:
-            obs_idx = np.arange(seq_len)
-        if len(obs_idx) == 0:
-            obs_idx = np.arange(seq_len)
+    cfg = {}
+    cfg_path = Path(iter_dir) / 'configs.yaml'
+    if cfg_path.exists():
+        try:
+            with open(cfg_path) as fh:
+                cfg = yaml.safe_load(fh) or {}
+        except Exception:
+            cfg = {}
 
-        if len(obs_idx) >= pred_len:
-            selected = obs_idx[-pred_len:]
-        else:
-            pad = np.full(pred_len - len(obs_idx), obs_idx[0])
-            selected = np.concatenate([pad, obs_idx])
+    family = next((f for f in ('EastSound', 'Limony', 'SPOT', 'moving_tongue',
+                               'Chrismas', 'MC_Microbiome')
+                   if str(tsl_dataset).startswith(f)), None)
 
-        pred[i] = input_x[i, selected, :]
-
-    return simplex_project_np(pred)
+    return _sn(input_x, x_mask, pred_shape, ctx={
+        'family':    family,
+        'root_path': cfg.get('dataset_root_path', ''),
+        'file_name': cfg.get('dataset_file_name', ''),
+        'seq_len':   cfg.get('seq_len'),
+        'stats':     {},
+    })
 
 
 def _compute_metrics_for_baseline(pred, true, true_mask=None):
@@ -439,210 +506,6 @@ def _compute_metrics_for_baseline(pred, true, true_mask=None):
             'pearson': pearson, 'cosine': cosine}
 
 
-def compute_baseline_metrics(base_path, exclude_models=None):
-    """
-    Compute MeanForecast and LastValueForecast baselines by reading directly
-    from mts_preprocessed CSV files.
-
-    Dataset configs (root_path, file_name, seq_len, pred_len) are parsed from
-    shell scripts in <base_path>/../scripts/microbiome/.  Only non-variant
-    scripts (no _revin0/_revin1/_mrevin1/_softmax1 suffix) are processed; each unique
-    (csv_path, seq_len, pred_len) combination is computed once.
-
-    Data loading mirrors micro_loader.py exactly:
-      - Skip first column (two columns for MovingQiita_NaN) as date/metadata.
-      - Apply simplex projection to each valid (non-NaN) row.
-      - Record original validity mask before forward-filling NaN rows.
-      - Use 80/10/10 train/val/test split; test border = len-num_test-seq_len.
-      - Targets = next pred_len valid observations after each input window.
-
-    For each test window, each valid input time point is already on the simplex
-    (simplex projection was applied globally).  Baseline predictions:
-      - MeanForecast:      mean of valid input steps, re-projected to simplex.
-      - LastValueForecast: last valid input step, re-projected to simplex.
-
-    Returns a DataFrame with the same columns as extract_results().
-    """
-    if exclude_models is None:
-        exclude_models = []
-
-    scripts_dir = Path(base_path).parent / 'scripts' / 'microbiome'
-    if not scripts_dir.is_dir():
-        print(f"  [info] Scripts dir not found: {scripts_dir} — skipping CSV-based baselines.")
-        return pd.DataFrame()
-
-    # '_norm1' is the legacy spelling of '_revin1'; both are recognised so
-    # existing result folders and PyOmniTS baseline names keep resolving.
-    # '_norm1' and '_softmax1' are legacy spellings kept so older result folders
-    # still resolve; neither is produced by the current scripts.
-    _VARIANT_SUFFIXES = ('_mrevin1', '_revin0', '_revin1', '_norm1', '_softmax1')
-
-    results = []
-    seen = set()  # (csv_path, seq_len, pred_len) already processed
-
-    for script_file in sorted(scripts_dir.rglob('*.sh')):
-        stem = script_file.stem
-        if any(stem.endswith(s) for s in _VARIANT_SUFFIXES):
-            continue
-
-        content = script_file.read_text()
-
-        def _var(key, text=content):
-            m = re.search(rf'^{key}=(.+)$', text, re.MULTILINE)
-            return m.group(1).strip() if m else None
-
-        root_path  = _var('dataset_root_path')
-        file_name  = _var('dataset_file_name')
-        seq_len_s  = _var('seq_len')
-        pred_len_s = _var('pred_len')
-
-        m_data = re.search(r'--data\s+(\S+)', content)
-        data_type = m_data.group(1) if m_data else None
-
-        m_mid = re.search(r'^model_id=\$\{model_name\}_(.+)$', content, re.MULTILINE)
-        dataset_name = m_mid.group(1).strip() if m_mid else None
-
-        if not all([root_path, file_name, seq_len_s, pred_len_s, data_type, dataset_name]):
-            continue
-
-        try:
-            seq_len  = int(seq_len_s)
-            pred_len = int(pred_len_s)
-        except ValueError:
-            continue
-
-        csv_path = os.path.join(root_path, file_name)
-        key = (csv_path, seq_len, pred_len)
-        if key in seen:
-            continue
-
-        if not os.path.exists(csv_path):
-            print(f"  [skip] CSV not found: {csv_path}")
-            continue
-
-        seen.add(key)
-
-        try:
-            df_raw = pd.read_csv(csv_path)
-        except Exception as e:
-            print(f"  [skip] Cannot read {csv_path}: {e}")
-            continue
-
-        N = len(df_raw)
-        num_train = int(N * 0.8)
-        num_test  = int(N * 0.1)
-        border1   = N - num_test - seq_len
-        border2   = N
-
-        if border1 < 0:
-            print(f"  [skip] Dataset too short for seq_len={seq_len}: {csv_path}")
-            continue
-
-        # Extract feature columns (mirrors each Dataset class in micro_loader.py)
-        if data_type == 'MovingQiita_NaN':
-            df_feat = df_raw.iloc[:, 2:]   # skip collection_timestamp + days_since_experiment_start
-        else:
-            df_feat = df_raw.iloc[:, 1:]   # skip date column
-
-        data_np = df_feat.values.astype(float)
-
-        # Simplex-project each valid (non-NaN) row, then forward-fill NaN rows
-        data_np = _simplex_proj(data_np)
-        orig_valid = ~np.isnan(data_np).any(axis=1)   # pre-fill validity mask
-        data_np = _forward_fill(data_np)
-
-        # Test section
-        data_test  = data_np[border1:border2]          # (N_test, F)
-        valid_test = orig_valid[border1:border2]        # (N_test,) bool
-        valid_idx  = np.where(valid_test)[0]            # local indices within test section
-
-        if len(valid_idx) < pred_len:
-            print(f"  [skip] Too few valid observations: {dataset_name} seq={seq_len} pred={pred_len}")
-            continue
-
-        # Number of test windows (matches Dataset.__len__)
-        last_pred_start = valid_idx[-pred_len]          # last valid idx that allows pred_len targets
-        n_samples = max(0, last_pred_start - seq_len + 1)
-
-        if n_samples == 0:
-            print(f"  [skip] No test samples: {dataset_name} seq={seq_len} pred={pred_len}")
-            continue
-
-        n_features = data_test.shape[1]
-        seq_pred   = f"{seq_len}_{pred_len}"
-
-        # Build baseline predictions and targets
-        pred_mean_arr     = np.empty((n_samples, n_features))
-        pred_last_arr     = np.empty((n_samples, n_features))
-        pred_seasonal_arr = np.empty((n_samples, pred_len, n_features))
-        target_arr        = np.empty((n_samples, pred_len, n_features))
-
-        for i in range(n_samples):
-            s_end = i + seq_len
-
-            # Input window validity (before forward fill)
-            x_valid = valid_test[i:s_end]           # (seq_len,) bool
-            x_window = data_test[i:s_end]            # (seq_len, F), forward-filled
-
-            # Target: next pred_len valid observations after the input window
-            start_pos = np.searchsorted(valid_idx, s_end)
-            tgt_idx = valid_idx[start_pos:start_pos + pred_len]
-            target_arr[i] = data_test[tgt_idx]
-
-            # MeanForecast: mean of valid input steps → re-project to simplex
-            valid_steps = x_window[x_valid]         # (n_valid, F)
-            if len(valid_steps) > 0:
-                mean_v = valid_steps.mean(axis=0)
-            else:
-                mean_v = x_window.mean(axis=0)      # fallback: all steps
-            s = mean_v.sum()
-            pred_mean_arr[i] = mean_v / max(s, 1e-12)
-
-            # LastValueForecast: last valid input step → re-project to simplex
-            valid_pos = np.where(x_valid)[0]
-            last_v = x_window[valid_pos[-1]] if len(valid_pos) > 0 else x_window[-1]
-            s = last_v.sum()
-            pred_last_arr[i] = last_v / max(s, 1e-12)
-
-            # SeasonalNaive: last pred_len observed input steps, chronological order
-            obs_idx = valid_pos if len(valid_pos) > 0 else np.arange(seq_len)
-            if len(obs_idx) >= pred_len:
-                sel = obs_idx[-pred_len:]
-            else:
-                pad = np.full(pred_len - len(obs_idx), obs_idx[0])
-                sel = np.concatenate([pad, obs_idx])
-            seasonal_steps = x_window[sel]          # (pred_len, F)
-            pred_seasonal_arr[i] = simplex_project_np(seasonal_steps)
-
-        pred_mean = np.broadcast_to(pred_mean_arr[:, np.newaxis, :],
-                                    (n_samples, pred_len, n_features)).copy()
-        pred_last = np.broadcast_to(pred_last_arr[:, np.newaxis, :],
-                                    (n_samples, pred_len, n_features)).copy()
-
-        for baseline_name, pred in (('MeanForecast', pred_mean),
-                                    ('LastValueForecast', pred_last),
-                                    ('SeasonalNaive', pred_seasonal_arr)):
-            raw_metrics = _compute_metrics_for_baseline(pred, target_arr, true_mask=None)
-            for raw_key, value in raw_metrics.items():
-                if value is None or (isinstance(value, float) and np.isnan(value)):
-                    continue
-                display_key = METRIC_NAME_MAP.get(raw_key, raw_key.upper())
-                results.append({
-                    'model_name':   baseline_name,
-                    'dataset_name': dataset_name,
-                    'seq_pred':     seq_pred,
-                    'metric_name':  display_key,
-                    'mean':         value,
-                    'std':          0.0,
-                    'n_iters':      1,
-                    'method_type':  'baseline',
-                })
-
-        print(f"  Baselines (CSV): dataset={dataset_name} seq_pred={seq_pred} n_samples={n_samples}")
-
-    return pd.DataFrame(results)
-
-
 def _pyomnits_to_tsl_dataset_name(name: str) -> str:
     """Translate PyOmniTS dataset name (_RelAbund) to TSL naming convention (_NaN)."""
     return name.replace('_RelAbund', '_NaN')
@@ -665,10 +528,18 @@ def compute_pyomnits_baselines(pyomnits_results_dir: str) -> pd.DataFrame:
     seen = set()  # (tsl_dataset_name, seq_pred) already processed
 
     base_dir = Path(pyomnits_results_dir)
-    _BASELINE_MODEL_NAMES = {'LastValueForecast', 'MeanForecast'}
+    # ARMA is excluded as a source, not because of its metrics but because of its
+    # arrays: compute_arma.py stores input_x on a dense grid (one row per calendar
+    # step) instead of the irregular observation list every other model saves, so
+    # its windows do not correspond to the test windows the baselines are defined
+    # on.  ARMA sorts first alphabetically, so without this it would win the
+    # source selection for most pairs and force SeasonalNaive to fall back.
+    _BASELINE_MODEL_NAMES = {'LastValueForecast', 'MeanForecast', 'SeasonalNaive', 'ARMA'}
 
     for dataset_family_dir in sorted(base_dir.iterdir()):
         if not dataset_family_dir.is_dir():
+            continue
+        if dataset_family_dir.name in _EXCLUDE_DATASET_FAMILIES:
             continue
 
         for model_dir in sorted(dataset_family_dir.iterdir()):
@@ -774,7 +645,12 @@ def compute_pyomnits_baselines(pyomnits_results_dir: str) -> pd.DataFrame:
                         last_val[:, np.newaxis, :], input_y.shape
                     ).copy()
 
-                    pred_seasonal = _seasonal_naive_forecast(input_x, x_mask, input_y.shape)
+                    # SeasonalNaive: reuse PyOmniTS' canonical implementation on
+                    # PyOmniTS' own arrays, so these rows are identical to the
+                    # ones in the PyOmniTS analysis summary rather than a
+                    # second, independently-drifting copy.
+                    pred_seasonal = _pyomnits_seasonal_naive(
+                        input_x, x_mask, input_y.shape, iter_dir, tsl_dataset)
 
                     tru_mask = y_mask.any(axis=-1) if y_mask is not None else None
 
@@ -1046,18 +922,21 @@ _SPOT_COMMUNITIES = [
 
 # Every fill arm that gets its own panel. Fill-agnostic rows (baselines, _mrevin1)
 # are duplicated across all of them. 'mfill' is the zero-shot-only window-local
-# mean fill (--impute mean_fill); only Chronos2/Moirai are run under it, so its
-# panel shows those two against the fill-agnostic rows.
-_FILLS = ('ffill', 'zfill', 'mfill')
+# mean fill (--impute mean_fill). 'nofill' is the zero-shot-only unfilled arm
+# (--impute none): the input window keeps its NaN and the model's own isnan-derived
+# observation mask handles the missingness, so it is only run for Chronos2/Moirai/
+# TiRex. Note none of these tags is a substring of another, which _detect_fill's
+# substring test relies on.
+_FILLS = ('ffill', 'zfill', 'mfill', 'nofill')
 
 
 def _detect_fill(name):
-    """Return 'ffill', 'zfill', 'mfill', or None (fill-agnostic) for a dataset name.
+    """Return 'ffill', 'zfill', 'mfill', 'nofill', or None (fill-agnostic).
 
-    'mfill' must be recognised, not left to fall through to None: an unrecognised
-    fill is treated as fill-agnostic and duplicated into every other fill panel,
-    where drop_duplicates in _canonicalize_datasets would let it displace the real
-    ffill/zfill rows and corrupt those figures.
+    'mfill'/'nofill' must be recognised, not left to fall through to None: an
+    unrecognised fill is treated as fill-agnostic and duplicated into every other
+    fill panel, where drop_duplicates in _canonicalize_datasets would let it
+    displace the real ffill/zfill rows and corrupt those figures.
     """
     for fill in _FILLS:
         if fill in name:
@@ -1328,6 +1207,17 @@ def main():
 
     df = extract_results(base_results_dir, exclude_models=exclude_models)
 
+    # Drop excluded datasets at the single point every scanned row passes through,
+    # so they cannot re-enter from storage, from the incremental merge, or from a
+    # future results path.
+    if len(df) > 0:
+        n_before = len(df)
+        df = df[~df['dataset_name'].astype(str)
+                  .str.startswith(_EXCLUDE_DATASET_PREFIXES)].reset_index(drop=True)
+        if len(df) < n_before:
+            print(f"  Excluded datasets ({', '.join(sorted(_EXCLUDE_DATASET_FAMILIES))}): "
+                  f"{n_before - len(df)} rows dropped")
+
     if len(df) == 0:
         print("No results found!")
         return
@@ -1373,20 +1263,14 @@ def main():
     else:
         print(f"\n[info] PyOmniTS results dir not found — skipping PyOmniTS baselines.")
 
-    # Compute naive baselines from TSL storage for any remaining pairs
-    print("\nComputing baseline metrics from TSL storage (fallback for missing pairs)...")
-    df_baselines = compute_baseline_metrics(base_results_dir, exclude_models=exclude_models)
-    if len(df_baselines) > 0:
-        if existing_baseline_keys:
-            df_baselines = df_baselines[~df_baselines.apply(
-                lambda r: (r['dataset_name'], r['seq_pred']) in existing_baseline_keys,
-                axis=1,
-            )].reset_index(drop=True)
-        if len(df_baselines) > 0:
-            df = pd.concat([df, df_baselines], ignore_index=True)
-            print(f"  TSL baseline rows added: {len(df_baselines)}")
-        else:
-            print("  All baselines already present — skipped.")
+    # The TSL-storage baseline path has been retired.  It recomputed the naive
+    # baselines on the gridded, forward-filled series with its own row-based
+    # 80/10/10 split, which is a different test set from the one the PyOmniTS
+    # arrays define -- so its numbers could never agree with the PyOmniTS
+    # analysis summary, and because both paths emitted the same '_NaN' dataset
+    # names the disagreement was invisible in the CSV.  PyOmniTS is now the sole
+    # source of baseline rows; a (dataset, seq_pred) pair with no PyOmniTS run
+    # simply has no baseline rather than a silently incomparable one.
 
     # Baseline rows are fill-agnostic (single norm, no ffill/zfill).  They are
     # duplicated into both fill variants during dataset canonicalization, inside
@@ -1453,6 +1337,12 @@ def main():
                             .reset_index(drop=True))
                 print(f"  Incremental merge: {n_old} existing + {len(scanned_seq_preds)} "
                       f"scanned seq_pred → {len(tag_df)} rows ({len(tag_df) - n_old:+d})")
+
+        # Final gate: the incremental merge pulls rows back in from the stored
+        # CSV, so excluded datasets have to be dropped here too, not only from
+        # the fresh scan.
+        tag_df = tag_df[~tag_df['dataset_name'].astype(str)
+                          .str.startswith(_EXCLUDE_DATASET_PREFIXES)].reset_index(drop=True)
 
         tag_df.to_csv(csv_path, index=False)
         print(f"\nResults saved to: {csv_path}")

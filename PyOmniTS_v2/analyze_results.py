@@ -15,14 +15,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 from utils.metrics import metric as compute_metrics
 from utils.tools import simplex_project_np
 
-import os
-
 # Site paths come from the environment so the code is not tied to one cluster.
 #   BENCHMARK_ROOT -- directory containing Time-Series-Library/ and PyOmniTS_v2/
-#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
-_DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
 
 _EVAL_TAG_RE = re.compile(
     r'^(eval_loss\w+_softmax\d+_simplexproj\d+)_\d{4}_\d{4}_\d{4}$'
@@ -77,6 +73,12 @@ def _canonicalize_variant(name: str) -> str:
     if name.endswith('_norm1'):
         return name[:-len('_norm1')] + '_revin1'
     return name.replace('_norm1_', '_revin1_')
+
+
+# Datasets excluded from the analysis entirely: no seasonal period is defined
+# for either (see _SEASONAL_PERIOD_DAYS in compute_baselines.py), so
+# SeasonalNaive silently degenerated to the plain naive forecast for them.
+_EXCLUDE_DATASET_PREFIXES = ('Chrismas', 'MC_Microbiome')
 
 
 def extract_results(base_path):
@@ -470,33 +472,39 @@ def _load_test_arrays_via_data_provider(configs_path: Path):
         return None
 
 
-def _seasonal_naive_forecast(input_x, x_mask, pred_shape):
+def _seasonal_naive_forecast(input_x, x_mask, pred_shape, iter_dir=None,
+                             dataset_name=None):
+    """SeasonalNaive, delegated to the canonical implementation in
+    compute_baselines so this module cannot drift from it again.
+
+    The period and the window timestamps are resolved there from the run's
+    configs.yaml; see compute_baselines._seasonal_naive_forecast.
     """
-    SeasonalNaive: predict by repeating the last pred_len actually-observed values
-    from the input window in chronological order, simplex-normalised per timestep.
-    """
-    n_samples, seq_len, n_features = input_x.shape
-    pred_len = pred_shape[1]
-    pred = np.empty((n_samples, pred_len, n_features))
+    import yaml
+    from compute_baselines import _seasonal_naive_forecast as _sn
 
-    for i in range(n_samples):
-        if x_mask is not None:
-            row_obs = x_mask[i].any(axis=-1)
-            obs_idx = np.where(row_obs)[0]
-        else:
-            obs_idx = np.arange(seq_len)
-        if len(obs_idx) == 0:
-            obs_idx = np.arange(seq_len)
+    cfg = {}
+    if iter_dir is not None:
+        cfg_path = Path(iter_dir) / 'configs.yaml'
+        if cfg_path.exists():
+            try:
+                with open(cfg_path) as fh:
+                    cfg = yaml.safe_load(fh) or {}
+            except Exception:
+                cfg = {}
 
-        if len(obs_idx) >= pred_len:
-            selected = obs_idx[-pred_len:]
-        else:
-            pad = np.full(pred_len - len(obs_idx), obs_idx[0])
-            selected = np.concatenate([pad, obs_idx])
+    name = str(dataset_name or cfg.get('dataset_name', ''))
+    family = next((f for f in ('EastSound', 'Limony', 'SPOT', 'moving_tongue',
+                               'Chrismas', 'MC_Microbiome')
+                   if name.startswith(f)), None)
 
-        pred[i] = input_x[i, selected, :]
-
-    return simplex_project_np(pred)
+    return _sn(input_x, x_mask, pred_shape, ctx={
+        'family':    family,
+        'root_path': cfg.get('dataset_root_path', ''),
+        'file_name': cfg.get('dataset_file_name', ''),
+        'seq_len':   cfg.get('seq_len'),
+        'stats':     {},
+    })
 
 
 def compute_baseline_metrics(base_path):
@@ -634,7 +642,9 @@ def compute_baseline_metrics(base_path):
                 ).copy()
 
                 # ── SeasonalNaive ─────────────────────────────────────────────
-                pred_seasonal = _seasonal_naive_forecast(input_x, x_mask, input_y.shape)
+                pred_seasonal = _seasonal_naive_forecast(
+                    input_x, x_mask, input_y.shape,
+                    iter_dir=iter_dir, dataset_name=dataset_name)
 
                 # ── Compute metrics ───────────────────────────────────────────
                 try:
@@ -844,7 +854,14 @@ def main():
     # in place, never discarded because a dataset is missing from this scan.
     incremental = not args.overwrite
 
-    datasets_to_process = ['SPOT', 'Limony', 'EastSound', 'moving_tongue', 'Chrismas']
+    # Chrismas and MC_Microbiome are excluded from the analysis (see
+    # _EXCLUDE_DATASET_PREFIXES): no seasonal
+    # period is defined for either (see _SEASONAL_PERIOD_DAYS in
+    # compute_baselines.py), so SeasonalNaive silently degenerated to the plain
+    # naive forecast there and their panels carried a baseline that was not the
+    # baseline it was labelled as.  Re-adding them requires defining a period and
+    # a _RAW_SPEC entry first.
+    datasets_to_process = ['SPOT', 'Limony', 'EastSound', 'moving_tongue']
     base_results_dir = args.results_dir
     output_root = Path(args.output_dir)
 
@@ -977,6 +994,12 @@ def main():
                             .reset_index(drop=True))
                 if len(tag_df) != n_pre:
                     print(f"  Post-merge variant expansion: {len(tag_df) - n_pre:+d} rows")
+
+        # Final gate: the incremental merge pulls rows back in from the stored
+        # CSV, so excluded datasets have to be dropped here too, not only by
+        # leaving them out of datasets_to_process.
+        tag_df = tag_df[~tag_df['dataset_name'].astype(str)
+                          .str.startswith(_EXCLUDE_DATASET_PREFIXES)].reset_index(drop=True)
 
         tag_df.to_csv(csv_path, index=False)
         print(f"\nCombined results saved to: {csv_path}")

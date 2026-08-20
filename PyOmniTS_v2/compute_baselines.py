@@ -1,7 +1,7 @@
 """
-Compute LastValueForecast and MeanForecast baselines for every unique
-(dataset_name, seq_pred) found under storage/results, and write the
-results in the standard eval-directory format accepted by
+Compute the LastValueForecast, MeanForecast and SeasonalNaive baselines for
+every unique (dataset_name, seq_pred) found under storage/results, and write
+the results in the standard eval-directory format accepted by
 visualize_feature_abundance.py.
 
 Output layout (mirrors V2 model runs — includes hyperparam_folder level):
@@ -34,6 +34,7 @@ import os
 import shutil
 import sys
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -89,37 +90,153 @@ def _last_value_forecast(input_x, x_mask, pred_shape):
     return np.broadcast_to(last_val[:, np.newaxis, :], pred_shape).copy()
 
 
-def _seasonal_naive_forecast(input_x, x_mask, pred_shape):
-    """
-    SeasonalNaive: predict by repeating the last pred_len actually-observed values
-    from the input window, in chronological order.  Each output timestep is
-    simplex-normalised so features sum to 1.
+# Seasonal period m per dataset family, in DAYS of wall-clock time.
+#
+# A family maps either to a single period, or to a {seq_len: period} dict when
+# the cycle to test depends on how much context the window holds.  The cadences
+# below were measured on the raw CSVs and set what is resolvable at all:
+#
+#   family         cadence (median gap)              period(s)
+#   EastSound      4 h, near-regular (128 obs/21 d)  1 d   (diurnal)
+#   SPOT           31 d, monthly on the 1st          365.25 d (annual)
+#   Limony         irregular: median 7 d, mean 15 d  per seq_len, below
+#   moving_tongue  24 h daily with gaps              per seq_len, below
+#
+# For Limony and moving_tongue the period follows the window length, so the lag
+# is always resolvable inside the context the models actually see: a 30-day
+# window is tested for a monthly cycle, a 360-day window for an annual one.  The
+# 180-day entry tests a half-year cycle, which has no mechanism behind it -- it
+# is reported for completeness and expected to be the weak one.
+_DAY = 1.0
+_SEASONAL_PERIOD_DAYS = {
+    "EastSound":     _DAY,
+    "SPOT":          365.25,
+    "Limony":        {15: 15.0, 30: 30.0, 180: 182.62, 360: 365.25},
+    "moving_tongue": {15: 15.0, 30: 30.0, 180: 182.62, 360: 365.25},
+}
 
-    When x_mask is provided a row is considered observed if any feature is marked True.
-    Falls back to the last pred_len rows of input_x when x_mask is None.
-    If fewer than pred_len observations exist the first available observation is
-    repeated to pad from the front.
+
+def _seasonal_period_days(top_dataset: str, seq_len: int) -> float | None:
+    """Wall-clock seasonal period in days, or None when no cycle is defined."""
+    spec = _SEASONAL_PERIOD_DAYS.get(top_dataset)
+    if isinstance(spec, dict):
+        return spec.get(int(seq_len))
+    return spec
+
+
+def _seasonal_naive_forecast(input_x, x_mask, pred_shape, ctx=None):
+    """
+    Canonical SeasonalNaive: every forecast repeats the observation one seasonal
+    period back, tiling that cycle forward when the horizon runs past it.
+
+    On a regular grid this is the textbook
+
+        y_hat[T+h] = y[T + h - m*(floor((h-1)/m) + 1)],   h = 1 .. pred_len
+
+    Here the series is irregular, so the same rule is applied in wall-clock time
+    rather than in observation counts.  For a target at time t, with the forecast
+    origin at the last input observation:
+
+        c    = smallest positive integer with t - c*m <= origin
+        tau  = t - c*m
+        y_hat(t) = the input-window observation whose timestamp is nearest tau
+
+    The `c` here is exactly the floor((h-1)/m) + 1 of the grid formula: it is what
+    keeps the lookup at or before the origin, so the forecast never reads a value
+    it is supposed to be predicting.  Lookups are confined to the input window, so
+    this stays a legitimate baseline -- nothing outside the models' context is
+    used.
+
+    ctx carries the metadata needed to rebuild the window timestamps -- `family`,
+    `root_path`, `file_name`, `seq_len` -- plus an optional `stats` dict.  All of
+    that is resolved inside this function, so the other baselines and the shared
+    `pred_fn(input_x, x_mask, pred_shape)` calling convention are untouched.
+
+    With no period defined for the family/seq_len, or when the reconstruction
+    fails to line up with the collated arrays, every sample degenerates to m = 1
+    (plain naive, i.e. the LastValueForecast prediction) rather than guessing.
+
+    Because the grid is irregular, tau rarely lands exactly on an observation.
+    The absolute match error |tau - t_nearest| is recorded in ctx['stats'] --
+    a large median error means the requested cycle is not resolvable at that
+    dataset's cadence and the number should not be read as seasonal.
     """
     n_samples, seq_len, n_features = input_x.shape
     pred_len = pred_shape[1]
     pred = np.empty((n_samples, pred_len, n_features))
 
+    ctx = ctx or {}
+    stats = ctx.get("stats")
+    family = ctx.get("family")
+    m_days = _seasonal_period_days(family, ctx["seq_len"]) if ctx.get("seq_len") else None
+
+    x_time = y_time = None
+    if m_days is not None:
+        try:
+            times = _window_times(family, ctx["root_path"], ctx["file_name"],
+                                  int(ctx["seq_len"]), pred_len)
+        except Exception as e:                      # missing/renamed raw CSV, etc.
+            print(f"  [warn] SeasonalNaive: cannot rebuild {family} window times: {e}")
+            times = None
+        if times is not None and _validate_window_times(
+            *times, input_x, pred_shape, x_mask
+        ):
+            x_time, y_time = _pack_times(*times, input_x.shape, pred_shape)
+        else:
+            print(f"  [warn] SeasonalNaive: {family} window-time reconstruction does "
+                  f"not match the collated arrays -- falling back to m=1")
+            m_days = None
+
+    match_err: list[float] = []
+    n_fallback = 0
+    n_clamped = n_targets = 0
+
     for i in range(n_samples):
         if x_mask is not None:
-            row_obs = x_mask[i].any(axis=-1)   # (seq_len,) bool
-            obs_idx = np.where(row_obs)[0]
+            obs_idx = np.where(x_mask[i].any(axis=-1))[0]   # (n_obs,) chronological
         else:
             obs_idx = np.arange(seq_len)
         if len(obs_idx) == 0:
             obs_idx = np.arange(seq_len)
 
-        if len(obs_idx) >= pred_len:
-            selected = obs_idx[-pred_len:]
-        else:
-            pad = np.full(pred_len - len(obs_idx), obs_idx[0])
-            selected = np.concatenate([pad, obs_idx])
+        usable = (
+            m_days is not None
+            and x_time is not None
+            and y_time is not None
+            and np.isfinite(x_time[i][obs_idx]).all()
+            and np.isfinite(y_time[i]).all()
+        )
+        if not usable:
+            pred[i] = input_x[i, obs_idx[-1], :]            # m = 1 fallback
+            n_fallback += 1
+            continue
 
-        pred[i] = input_x[i, selected, :]
+        t_obs = x_time[i][obs_idx]
+        origin = t_obs[-1]
+        # c = ceil((t - origin) / m), at least 1 -- the irregular-grid analogue
+        # of floor((h-1)/m) + 1.
+        c = np.maximum(np.ceil((y_time[i] - origin) / m_days), 1.0)
+        tau = y_time[i] - c * m_days
+
+        nearest = np.abs(t_obs[None, :] - tau[:, None]).argmin(axis=1)
+        match_err.extend(np.abs(t_obs[nearest] - tau).tolist())
+        # tau outside the window's observed range means the requested lag is not
+        # covered by the context at all and the lookup clamps to an endpoint.
+        n_clamped += int(((tau < t_obs[0]) | (tau > origin)).sum())
+        n_targets += len(tau)
+        pred[i] = input_x[i, obs_idx[nearest], :]
+
+    if stats is not None:
+        err = np.asarray(match_err) if match_err else np.array([np.nan])
+        stats.update(
+            m_days=m_days,
+            n_samples=n_samples,
+            n_fallback=int(n_fallback),
+            n_clamped=int(n_clamped),
+            n_targets=int(n_targets),
+            match_err_med=float(np.nanmedian(err)),
+            match_err_p90=float(np.nanpercentile(err, 90)),
+        )
 
     return simplex_project_np(pred)
 
@@ -129,6 +246,114 @@ BASELINES = {
     "MeanForecast":      _mean_forecast,
     "SeasonalNaive":     _seasonal_naive_forecast,
 }
+
+
+# ---------------------------------------------------------------------------
+# Window timestamps
+#
+# The collated arrays carry only x_mark / y_mark, which each loader normalises by
+# a per-window L_TOTAL_td that is not recoverable from the saved arrays.  The
+# wall-clock SeasonalNaive needs absolute times, so the observation dates and the
+# sliding window are rebuilt here from the raw CSV, mirroring
+# data/data_provider/datasets/{family}.py.  _validate_window_times() checks the
+# reconstruction against what data_provider actually returned before any of it is
+# used, so drift between the two shows up as a warning rather than wrong numbers.
+# ---------------------------------------------------------------------------
+
+# family -> (date column ('' = first column), window unit, extra columns to drop)
+_RAW_SPEC = {
+    "EastSound":     ("TimepointDate",        "hours",  ()),
+    "Limony":        ("date",                 "days",   ()),
+    "SPOT":          ("",                     "months", ()),
+    "moving_tongue": ("collection_timestamp", "days",
+                      ("sample_name", "days_since_experiment_start")),
+}
+
+
+def _raw_dates(family: str, root_path: str, file_name: str):
+    """Observation dates in loader order, after the loader's row filtering."""
+    import pandas as pd
+
+    date_col, _, drop_cols = _RAW_SPEC[family]
+    df = pd.read_csv(os.path.join(root_path, file_name))
+    df = df.rename(columns={date_col or df.columns[0]: "date"})
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df = df.drop(columns=list(drop_cols), errors="ignore")
+    df = df.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+
+    feature_cols = [c for c in df.columns if c != "date"]
+    feats = df[feature_cols].apply(pd.to_numeric, errors="coerce")
+    all_zero = feats.notna().all(axis=1) & (feats.sum(axis=1) == 0)
+    df = df.loc[~all_zero].reset_index(drop=True)
+    if family in ("SPOT", "moving_tongue"):
+        df = df.dropna(subset=feature_cols, how="all").reset_index(drop=True)
+
+    return pd.to_datetime(df["date"].values)
+
+
+def _window_times(family: str, root_path: str, file_name: str,
+                  seq_len: int, pred_len: int):
+    """
+    Rebuild the sliding window and the 80/10/10 sequential split.
+
+    Returns (x_times, y_times) for the test split as lists of float arrays in
+    days since epoch, or None when the family has no raw spec.
+    """
+    import pandas as pd
+
+    if family not in _RAW_SPEC:
+        return None
+
+    dates = _raw_dates(family, root_path, file_name)
+    unit = _RAW_SPEC[family][1]
+    offset = (pd.DateOffset(hours=seq_len)  if unit == "hours"  else
+              pd.DateOffset(months=seq_len) if unit == "months" else
+              pd.Timedelta(days=seq_len))
+
+    n = len(dates)
+    days = (dates - pd.Timestamp("1970-01-01")) / pd.Timedelta(days=1)
+    days = np.asarray(days, dtype=float)
+
+    windows = []
+    for i in range(n):
+        start = dates[i]
+        x_idx = np.where((dates >= start) & (dates < start + offset))[0]
+        if len(x_idx) == 0:
+            continue
+        last_x = x_idx[-1]
+        if last_x + pred_len >= n:
+            break
+        windows.append((x_idx, np.arange(last_x + 1, last_x + 1 + pred_len)))
+
+    n_windows = len(windows)
+    if n_windows == 0:
+        return None
+    n_test = int(np.ceil(0.1 * n_windows))       # train_test_split(shuffle=False)
+    test = windows[n_windows - n_test:]
+    return [days[xi] for xi, _ in test], [days[yi] for _, yi in test]
+
+
+def _pack_times(x_times, y_times, x_shape, y_shape):
+    """Pad reconstructed times onto the collated array shapes; NaN on padding."""
+    x_time = np.full(x_shape[:2], np.nan)
+    y_time = np.full(y_shape[:2], np.nan)
+    for i, (xt, yt) in enumerate(zip(x_times, y_times)):
+        x_time[i, :len(xt)] = xt
+        y_time[i, :len(yt)] = yt
+    return x_time, y_time
+
+
+def _validate_window_times(x_times, y_times, input_x, pred_shape, x_mask):
+    """True when the reconstruction lines up with what data_provider returned."""
+    if len(x_times) != len(input_x) or len(y_times) != pred_shape[0]:
+        return False
+    if any(len(yt) != pred_shape[1] for yt in y_times):
+        return False
+    if x_mask is not None:
+        n_obs = x_mask.any(axis=-1).sum(axis=1)
+        if any(len(xt) != n for xt, n in zip(x_times, n_obs)):
+            return False
+    return True
 
 
 def _base_dataset_name(name: str) -> str:
@@ -493,6 +718,20 @@ def compute_and_save_baselines(results_dir: Path, top_datasets: list[str],
                         )
 
                         for bname, bfn in BASELINES.items():
+                            if bname == "SeasonalNaive":
+                                cfg = _load_configs(src_iter_dir / "configs.yaml")
+                                stats: dict = {}
+                                bfn = partial(_seasonal_naive_forecast, ctx={
+                                    "family":     top_dataset,
+                                    "root_path":  cfg.get("dataset_root_path", ""),
+                                    "file_name":  cfg.get("dataset_file_name", ""),
+                                    "seq_len":    seq_len_override if seq_len_override
+                                                  is not None else cfg.get("seq_len"),
+                                    "stats":      stats,
+                                })
+                            else:
+                                stats = None
+
                             _write_baseline_eval(
                                 baseline_name=bname,
                                 pred_fn=bfn,
@@ -507,6 +746,18 @@ def compute_and_save_baselines(results_dir: Path, top_datasets: list[str],
                                 seq_len_override=seq_len_override,
                             )
 
+                            if stats:
+                                md = stats["m_days"]
+                                line = (f"      seasonal period m="
+                                        f"{'none (m=1 naive)' if md is None else f'{md:g} d'}"
+                                        f"; lag match error med/p90 = "
+                                        f"{stats['match_err_med']:.1f}/"
+                                        f"{stats['match_err_p90']:.1f} d")
+                                if stats["n_fallback"]:
+                                    line += (f"; {stats['n_fallback']}/{stats['n_samples']} "
+                                             f"window(s) fell back to m=1")
+                                print(line)
+
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -516,7 +767,7 @@ def main():
     script_dir = Path(__file__).parent
 
     parser = argparse.ArgumentParser(
-        description="Compute and save LastValueForecast / MeanForecast baselines."
+        description="Compute and save LastValueForecast / MeanForecast / SeasonalNaive baselines."
     )
     parser.add_argument(
         "--results-dir",
