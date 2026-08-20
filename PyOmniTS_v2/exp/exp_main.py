@@ -66,7 +66,10 @@ class Exp_Main(Exp_Basic):
             return self._simplex_project_flattened_outputs(outputs)
         # L1-normalising over an observation axis would corrupt the training
         # signal, so only the standard (B, T, C) layout is projected here.
-        if not (pred.ndim == 3 and pred.shape[-1] == self.revin_layer.num_features):
+        # Read the channel count from configs, not self.revin_layer: simplex
+        # projection runs unconditionally but the RevIN layer only exists when
+        # configs.revin is set.
+        if not (pred.ndim == 3 and pred.shape[-1] == self.configs.enc_in):
             return outputs
         pred = pred.clamp(min=0)
         row_sums = pred.sum(dim=-1, keepdim=True)
