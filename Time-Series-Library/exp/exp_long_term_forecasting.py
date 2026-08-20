@@ -22,13 +22,17 @@ warnings.filterwarnings('ignore')
 
 class Exp_Long_Term_Forecast(Exp_Basic):
     def __init__(self, args):
+        # Set before super(): Exp_Basic.__init__ calls _build_model(), and for
+        # MC_prediction that reaches _mc_graph_series, which reads this flag.
+        self.use_mask_revin = bool(getattr(args, 'mask_revin', 0))
         super(Exp_Long_Term_Forecast, self).__init__(args)
         # Canonical RevIN (layers/StandardNorm.Normalize), applied uniformly to
         # every model so --revin means the same thing everywhere. affine=False
         # keeps it parameter-free, which is what lets it live out here on the
         # experiment rather than inside each model's forward pass.
         self.revin_layer = Normalize(args.enc_in, affine=False)
-        self.use_mask_revin = bool(getattr(args, 'mask_revin', 0))
+        # Checked after super() so it sees the seq_len/label_len that the loader
+        # may have rewritten (hours -> row counts) during _build_model.
         if self.use_mask_revin and args.label_len > args.seq_len:
             raise ValueError(
                 f'--mask_revin 1 needs label_len <= seq_len (got {args.label_len} > '
