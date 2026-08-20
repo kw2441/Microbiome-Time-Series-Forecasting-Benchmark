@@ -19,9 +19,13 @@ class Model(nn.Module):
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
+        # Chronos derives its observation mask from isnan(context), so under
+        # --impute none we hand it the unfilled window and let it mask internally.
+        self.keep_nan = getattr(configs, 'impute', '') == 'none'
 
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
-        x_enc = torch.nan_to_num(x_enc, nan=0.0)
+        if not self.keep_nan:
+            x_enc = torch.nan_to_num(x_enc, nan=0.0)
 
         B, L, C = x_enc.shape
         x_enc = x_enc.permute(0, 2, 1)

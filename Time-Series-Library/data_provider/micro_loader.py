@@ -244,6 +244,11 @@ class _DatasetMicroBase(Dataset):
     def _assert_dense_windows(self):
         """Every sampled window must be NaN-free once imputation has run.
 
+        Exception: ``--impute none`` deliberately leaves the input windows unfilled so
+        that models with native missing-data handling see the real pattern. That mode
+        is gated in run.py to zero_shot_forecast (no RevIN, no training) and to models
+        that build an isnan mask, so the reduction hazard described below cannot arise.
+
         Still required now that ``self.row_mask`` carries missingness downstream:
         ``NaN * 0 == NaN`` in IEEE-754, so a NaN sitting in a masked position would
         poison the masked reduction in RevIN and take the whole batch with it.
@@ -252,6 +257,8 @@ class _DatasetMicroBase(Dataset):
         slipping through would otherwise surface as a NaN loss hours into a job,
         so fail here, at dataset construction, where the cause is still obvious.
         """
+        if self.impute == 'none':
+            return
         for s in self.window_starts:
             if np.isnan(self.data_x[s:s + self.seq_len]).any():
                 raise ValueError(

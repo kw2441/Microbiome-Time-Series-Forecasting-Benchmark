@@ -31,9 +31,14 @@ class Model(nn.Module):
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
+        # Moirai2Forecast.predict() sets past_observed_target = ~isnan(past_target) and
+        # fills the gaps with CausalMeanImputation, so NaN is its intended input. Under
+        # --impute none we stop pre-filling and let it do that itself.
+        self.keep_nan = getattr(configs, 'impute', '') == 'none'
 
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
-        x_enc = torch.nan_to_num(x_enc, nan=0.0)
+        if not self.keep_nan:
+            x_enc = torch.nan_to_num(x_enc, nan=0.0)
         outputs = []
         for i in range(x_enc.shape[-1]):
             output = self.model.predict(x_enc[...,i].cpu().numpy())

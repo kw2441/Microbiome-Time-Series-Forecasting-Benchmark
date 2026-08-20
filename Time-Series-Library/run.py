@@ -157,12 +157,18 @@ if __name__ == '__main__':
     parser.add_argument('--decomp_method', type=str, default='moving_avg',
                         help='method of series decompsition, only support moving_avg or dft_decomp')
     parser.add_argument('--impute', type=str, default='forward_fill',
-                        choices=['forward_fill', 'backward_fill', 'zero_fill', 'mean_fill'],
+                        choices=['forward_fill', 'backward_fill', 'zero_fill', 'mean_fill', 'none'],
                         help='how NaN rows in the micro datasets are filled, in data space, '
                              'before the model sees them; this is the only place missingness is handled. '
                              'mean_fill is window-local: each unobserved row of an input window is filled '
                              'with the mean of that window\'s observed rows, so the fill value changes '
-                             'from window to window; the other three are decided once per series')
+                             'from window to window; the other three are decided once per series. '
+                             'none performs NO fill: input windows keep their NaN so that models with '
+                             'native missing-data handling (Chronos2, Moirai, TiRex all build an '
+                             'isnan-derived observation mask) see the real missingness pattern instead '
+                             'of an imputed value. Forecast targets are unaffected -- they are drawn '
+                             'from observed rows only -- so metrics stay comparable across fills. '
+                             'Only valid for zero_shot_forecast; see run.py validation below')
     parser.add_argument('--revin', type=int, default=1,
                         help='canonical RevIN (layers/StandardNorm.Normalize) at experiment level, '
                              'applied identically to every model; 0=off 1=on')
@@ -290,6 +296,28 @@ if __name__ == '__main__':
             parser.error(f'--mask_revin 1 needs a loader that emits an observation mask; '
                          f'--data {args.data} does not. Supported: '
                          f'{sorted(_MASK_AWARE_DATA)}')
+
+    if args.impute == 'none':
+        # Models that handle raw NaN themselves, so it is signal rather than poison.
+        # Chronos2/TiRex derive an isnan observation mask and feed it to the model;
+        # Moirai (v2) flags observed steps and fills with CausalMeanImputation;
+        # TimesFM 2.5 applies strip_leading_nans + linear_interpolation. The last two
+        # are imputation-based rather than mask-based -- still the model's own
+        # missing-data policy, which is what this arm compares against ours.
+        _NATIVE_NAN_MODELS = {'Chronos2', 'Moirai', 'TiRex', 'TimesFM'}
+        if args.task_name != 'zero_shot_forecast':
+            parser.error(f'--impute none is only valid for --task_name '
+                         f'zero_shot_forecast (got {args.task_name!r}). The trained path '
+                         f'runs RevIN, whose masked reductions propagate NaN '
+                         f'(NaN * 0 == NaN), so an unfilled window would surface as a '
+                         f'NaN loss hours into the job.')
+        if args.model not in _NATIVE_NAN_MODELS:
+            parser.error(f'--impute none requires a model that handles NaN natively; '
+                         f'{args.model} does not. Supported: '
+                         f'{sorted(_NATIVE_NAN_MODELS)}. Sundial builds its patch mask as '
+                         f'torch.ones_like(x) without checking isnan, and TimeMoE embeds '
+                         f'each step through a plain Linear -- both would propagate NaN '
+                         f'into the network and return NaN forecasts.')
 
     if torch.cuda.is_available() and args.use_gpu:
         args.device = torch.device('cuda:{}'.format(args.gpu))

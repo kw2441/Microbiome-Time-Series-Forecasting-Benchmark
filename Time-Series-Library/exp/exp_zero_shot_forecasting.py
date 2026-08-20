@@ -69,8 +69,13 @@ class Exp_Zero_Shot_Forecast(Exp_Basic):
                 batch_x_mark = batch_x_mark.float().to(self.device)
                 batch_y_mark = batch_y_mark.float().to(self.device)
 
-                # Replace NaN with 0 in encoder input (no-op for clean datasets)
-                batch_x = torch.nan_to_num(batch_x, nan=0.0)
+                # Replace NaN with 0 in encoder input (no-op for clean datasets).
+                # Under --impute none the NaN *is* the signal: Chronos2/Moirai/TiRex
+                # each derive an observation mask from isnan, so zeroing it here would
+                # silently turn "missing" into "observed zero". run.py restricts that
+                # mode to those models.
+                if self.args.impute != 'none':
+                    batch_x = torch.nan_to_num(batch_x, nan=0.0)
 
                 # decoder input
                 dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
@@ -195,7 +200,9 @@ class Exp_Zero_Shot_Forecast(Exp_Basic):
                         batch_y = batch_y.float().to(self.device)
                         batch_x_mark = batch_x_mark.float().to(self.device)
                         batch_y_mark = batch_y_mark.float().to(self.device)
-                        batch_x = torch.nan_to_num(batch_x, nan=0.0)
+                        # See the corresponding comment in the test loop above.
+                        if self.args.impute != 'none':
+                            batch_x = torch.nan_to_num(batch_x, nan=0.0)
                         dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
                         dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
                         dec_inp = torch.nan_to_num(dec_inp, nan=0.0)
