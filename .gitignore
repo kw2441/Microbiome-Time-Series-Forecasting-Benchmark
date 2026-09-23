@@ -1,6 +1,3 @@
-# Datasets are not distributed with this repository.
-Data/
-
 # Run outputs: training runs, checkpoints, SLURM logs, derived analysis artefacts.
 storage/
 storage_cache/
@@ -25,4 +22,4 @@ __pycache__/
 # Per-run config records written by PyOmniTS utils/configs.py. They record what a run
 # was invoked with and are never read back into it (configs come from argparse), so
 # they are run output like storage/ and the SLURM logs -- and they embed site paths.
-PyOmniTS_v2/configs/
+Irregular-Multivariate-Time-Series-Models/configs/
