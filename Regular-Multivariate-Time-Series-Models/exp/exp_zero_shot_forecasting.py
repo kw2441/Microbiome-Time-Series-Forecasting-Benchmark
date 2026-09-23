@@ -2,6 +2,7 @@ from data_provider.data_factory import data_provider
 from exp.exp_basic import Exp_Basic
 from utils.tools import EarlyStopping, adjust_learning_rate, visual
 from utils.simplex import simplex_project_np
+from exp._zs_align import required_horizon, gather_targets
 from utils.metrics import metric
 from utils.losses import masked_mse_loss
 import torch
@@ -20,7 +21,19 @@ warnings.filterwarnings('ignore')
 
 class Exp_Zero_Shot_Forecast(Exp_Basic):
     def __init__(self, args):
+        # Before super(): Exp_Basic.__init__ builds the model, and the wrappers size
+        # their forecast by args.zs_horizon. Loading the splits here also lets
+        # EastSound convert seq_len from hours to rows before Moirai reads it.
+        flags = ['test'] + (['train', 'val'] if getattr(args, 'save_split_arrays', 0) else [])
+        args.zs_horizon, self.zs_aligned = required_horizon(args, data_provider, flags)
         super(Exp_Zero_Shot_Forecast, self).__init__(args)
+
+    def _select_outputs(self, outputs, batch):
+        """Forecast steps to score: each target's own grid offset when aligned,
+        otherwise the last pred_len steps (the pre-2026-09-23 rule)."""
+        if self.zs_aligned and len(batch) > 5:
+            return gather_targets(outputs, batch[5])
+        return outputs[:, -self.args.pred_len:, :]
 
     def _build_model(self):
         model = self.model_dict[self.args.model].Model(self.args).float()
@@ -90,7 +103,7 @@ class Exp_Zero_Shot_Forecast(Exp_Basic):
                     outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
 
                 f_dim = -1 if self.args.features == 'MS' else 0
-                outputs = outputs[:, -self.args.pred_len:, :]
+                outputs = self._select_outputs(outputs, batch)
                 batch_y = batch_y[:, -self.args.pred_len:, :].to(self.device)
                 outputs = outputs.detach().cpu().numpy()
                 batch_y = batch_y.detach().cpu().numpy()
@@ -178,6 +191,13 @@ class Exp_Zero_Shot_Forecast(Exp_Basic):
                         'pearson': float(pear), 'cosine': float(cos)}
         with open(folder_path + 'metric.json', 'w') as jf:
             json.dump(metrics_dict, jf, indent=2)
+        # Kept out of metric.json so result parsers see no new keys.
+        with open(folder_path + 'zs_alignment.json', 'w') as jf:
+            json.dump({'zs_align_targets': bool(self.zs_aligned),
+                       'zs_horizon': int(self.args.zs_horizon),
+                       'pred_len': int(self.args.pred_len)}, jf, indent=2)
+        if self.zs_aligned:
+            np.save(folder_path + 'target_offsets.npy', test_data.target_offsets)
 
         if getattr(self.args, 'save_arrays', 1):
             np.save(folder_path + 'output_pred.npy', preds)
@@ -207,7 +227,7 @@ class Exp_Zero_Shot_Forecast(Exp_Basic):
                         dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
                         dec_inp = torch.nan_to_num(dec_inp, nan=0.0)
                         out = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
-                        out = out[:, -self.args.pred_len:, :].detach().cpu().numpy()
+                        out = self._select_outputs(out, batch).detach().cpu().numpy()
                         split_pred_list.append(out)
                         split_y_list.append(batch_y[:, -self.args.pred_len:, :].detach().cpu().numpy())
                 split_pred = np.concatenate(split_pred_list, axis=0)

@@ -21,7 +21,8 @@ class Model(nn.Module):
             module=Moirai2Module.from_pretrained(
                 f"Salesforce/moirai-2.0-R-small",
             ),
-            prediction_length=configs.pred_len,
+            # Out to the furthest target offset under --zs_align_targets (exp/_zs_align.py).
+            prediction_length=getattr(configs, 'zs_horizon', None) or configs.pred_len,
             context_length=configs.seq_len,
             target_dim=1,
             feat_dynamic_real_dim=0,

@@ -49,6 +49,9 @@ class Model(nn.Module):
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
+        # Steps to forecast: out to the furthest target offset under --zs_align_targets
+        # (exp/_zs_align.py), else pred_len.
+        self.horizon = getattr(configs, 'zs_horizon', None) or configs.pred_len
         # Native handling is linear interpolation; see the class docstring.
         self.keep_nan = getattr(configs, 'impute', '') == 'none'
         self.per_core_batch_size = getattr(configs, 'timesfm_batch_size', 32)
@@ -62,12 +65,12 @@ class Model(nn.Module):
         (EastSound divides by _HOURS_PER_ROW), so configs.seq_len is stale here.
         compile() rounds both bounds up to legal multiples internally.
         """
-        key = (context_len, self.pred_len)
+        key = (context_len, self.horizon)
         if self._compiled_for == key:
             return
         self.model.compile(timesfm.ForecastConfig(
             max_context=context_len,
-            max_horizon=self.pred_len,
+            max_horizon=self.horizon,
             normalize_inputs=True,
             per_core_batch_size=self.per_core_batch_size,
             use_continuous_quantile_head=True,
@@ -89,7 +92,7 @@ class Model(nn.Module):
 
         # inputs is typed list[np.ndarray] -- a list of 1-D contexts.
         point, _quantiles = self.model.forecast(
-            horizon=self.pred_len,
+            horizon=self.horizon,
             inputs=list(series.detach().cpu().numpy()),
         )
 
@@ -97,7 +100,7 @@ class Model(nn.Module):
         # patch size (128), so slice back down to pred_len.
         dec_out = torch.as_tensor(np.asarray(point), dtype=x_enc.dtype,
                                   device=x_enc.device)
-        dec_out = dec_out[..., :self.pred_len].reshape(B, C, self.pred_len)
+        dec_out = dec_out[..., :self.horizon].reshape(B, C, self.horizon)
         return dec_out.permute(0, 2, 1)
 
     def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):

@@ -20,6 +20,13 @@ def adjust_learning_rate(optimizer, epoch, args):
         }
     elif args.lradj == 'type3':
         lr_adjust = {epoch: args.learning_rate if epoch < 3 else args.learning_rate * (0.9 ** ((epoch - 3) // 1))}
+    elif args.lradj == 'delayed_step':
+        # The irregular arm's default (Irregular-Multivariate-Time-Series-Models
+        # exp_main.py DelayedStepDecayLR): 0-based epoch k runs at
+        # lr * (1 if k < 2 else 0.8 ** (k - 2)). exp_long_term_forecasting calls this
+        # with epoch = (just-finished 0-based epoch) + 1, i.e. the index of the epoch
+        # about to run, so the same function of `epoch` reproduces it exactly.
+        lr_adjust = {epoch: args.learning_rate * (1.0 if epoch < 2 else 0.8 ** (epoch - 2))}
     elif args.lradj == "cosine":
         lr_adjust = {epoch: args.learning_rate /2 * (1 + math.cos(epoch / args.train_epochs * math.pi))}
     if epoch in lr_adjust.keys():

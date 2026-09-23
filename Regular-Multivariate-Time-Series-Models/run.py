@@ -180,6 +180,18 @@ if __name__ == '__main__':
                              'dataset; 0=off 1=on. Additive: --revin 1 alone is unchanged.')
     parser.add_argument('--save_arrays', type=int, default=1, help='save pred/true/input npy arrays after testing; True 1 False 0')
     parser.add_argument('--save_split_arrays', type=int, default=0, help='also save train/val split predictions after testing; True 1 False 0')
+    parser.add_argument('--purge_split', type=int, default=0,
+                        help='microbiome loaders: drop training windows whose targets reach the '
+                             'first test target, so no observation is both a training target and a '
+                             'test target (data_provider/micro_loader.py::compute_route_b_windows). '
+                             'Test and validation windows are unchanged. 0=off 1=on.')
+    parser.add_argument('--zs_align_targets', type=int, default=1,
+                        help='zero_shot_forecast on the microbiome loaders: forecast out to the grid '
+                             'offset of the furthest target and score each target at its own offset, '
+                             'rather than scoring grid step k against the k-th next observation. '
+                             'Route B targets are observations, so on a sparse grid (limony, 93%% '
+                             'missing) step k and target k can be weeks apart. 1=on (default), '
+                             '0=the pre-2026-09-23 behaviour.')
     parser.add_argument('--down_sampling_layers', type=int, default=0, help='num of down sampling layers')
     parser.add_argument('--down_sampling_window', type=int, default=1, help='down sampling window size')
     parser.add_argument('--down_sampling_method', type=str, default=None,

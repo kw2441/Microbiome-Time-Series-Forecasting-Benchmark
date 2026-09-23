@@ -131,7 +131,7 @@ def mean_impute(data):
     return data_copy
 
 
-def compute_route_b_windows(valid_indices, n_total, seq_len, pred_len):
+def compute_route_b_windows(valid_indices, n_total, seq_len, pred_len, purge=0):
     """Authoritative Route B windowing — single source of truth.
 
     Given the FULL-series observed-row indices (``valid_indices``), the total
@@ -149,6 +149,15 @@ def compute_route_b_windows(valid_indices, n_total, seq_len, pred_len):
     The returned positions are absolute grid-row indices into the FULL series,
     which is exactly the coordinate system used when plotting the raw ground
     truth — so predictions placed at these positions align with ground truth.
+
+    ``purge=1`` removes every training window whose targets reach the first test
+    target. The split is taken over window *starts*, and a window's targets lie
+    ``seq_len`` rows and up to ``pred_len`` observations later, so without this the
+    last training windows can be trained on observations that are later scored as
+    test targets (9 of the 111 benchmark settings, 20 windows in total). Test and
+    validation windows are unchanged, so every method is still scored on the same
+    test targets, and on settings without such overlap the purge is a no-op.
+    ``starts_all`` is the unpurged list.
     """
     import math
     vi = np.asarray(valid_indices, dtype=int)
@@ -169,6 +178,11 @@ def compute_route_b_windows(valid_indices, n_total, seq_len, pred_len):
         'val':   starts[n_train:n_train + n_val],
         'test':  starts[n_train + n_val:],
     }
+    if purge and len(split_starts['test']) and len(split_starts['train']):
+        first_test_target = int(vi[vi >= int(split_starts['test'][0]) + seq_len][0])
+        last_target = np.array([int(vi[vi >= int(r) + seq_len][:pred_len][-1])
+                                for r in split_starts['train']])
+        split_starts['train'] = split_starts['train'][last_target < first_test_target]
     splits = {}
     for name, ws in split_starts.items():
         pred_indices = []
@@ -191,7 +205,8 @@ class _DatasetMicroBase(Dataset):
     """
     def _route_b_split(self):
         _, splits = compute_route_b_windows(
-            self.valid_indices, len(self.data_x), self.seq_len, self.pred_len
+            self.valid_indices, len(self.data_x), self.seq_len, self.pred_len,
+            purge=getattr(self.args, 'purge_split', 0)
         )
         flag = {0: 'train', 1: 'val', 2: 'test'}[self.set_type]
         self.window_starts = splits[flag]['window_starts']
@@ -199,6 +214,16 @@ class _DatasetMicroBase(Dataset):
         # with self.window_starts); consumed by the abundance visualizer for
         # correct ground-truth alignment.
         self.pred_indices_per_window = splits[flag]['pred_indices']
+        # Grid offset of each target from the forecast origin s_end = start + seq_len:
+        # offset 0 is the first grid row after the window. Route B targets are the next
+        # pred_len *observed* rows, so on a sparse grid these are not 0..pred_len-1.
+        # Consumed by the zero-shot path (--zs_align_targets), which forecasts out to
+        # the furthest offset and reads each target at its own offset -- the same rule
+        # compute_arma.py uses -- instead of scoring grid step k against observation k.
+        self.target_offsets = np.array(
+            [np.asarray(p, dtype=int) - (int(s) + self.seq_len)
+             for s, p in zip(self.window_starts, self.pred_indices_per_window)],
+            dtype=int).reshape(len(self.window_starts), self.pred_len)
         # Per-grid-row observation mask, 1.0 = observed BEFORE --impute ran. Shape
         # (n_rows, 1): missingness in these loaders is all-or-nothing per row
         # (orig_valid_mask uses .any(axis=1)), so one column broadcasts across
@@ -300,6 +325,19 @@ class _DatasetMicroBase(Dataset):
             label_obs = obs[self.seq_len - self.label_len:]
             seq_y[:self.label_len][~label_obs] = window_mean
         return seq_x, seq_y
+
+    def _emit(self, index, seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask):
+        """Return one sample; zero-shot runs with --zs_align_targets also get the
+        (pred_len,) grid offsets of this window's targets as a 6th element.
+
+        The trained path is untouched: it keeps the 5-tuple, whose 5th element is
+        the observed-row mask consumed by --mask_revin.
+        """
+        if (getattr(self.args, 'task_name', '') == 'zero_shot_forecast'
+                and getattr(self.args, 'zs_align_targets', 0)):
+            return (seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask,
+                    self.target_offsets[index])
+        return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
 
     def __len__(self):
         return len(self.window_starts)
@@ -505,7 +543,7 @@ class Dataset_EastSound(_DatasetMicroBase):
         if self.impute == 'mean_fill':
             seq_x, seq_y = self._window_mean_fill(seq_x, seq_y, s_begin)
 
-        return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
+        return self._emit(index, seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask)
 
     def __len__(self):
         # Calculate the maximum starting index where we can still have enough valid observations
@@ -698,7 +736,7 @@ class Dataset_SPOT(_DatasetMicroBase):
         if self.impute == 'mean_fill':
             seq_x, seq_y = self._window_mean_fill(seq_x, seq_y, s_begin)
 
-        return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
+        return self._emit(index, seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask)
 
     def __len__(self):
         if len(self.valid_indices) < self.pred_len:
@@ -889,7 +927,7 @@ class Dataset_Limony(_DatasetMicroBase):
         if self.impute == 'mean_fill':
             seq_x, seq_y = self._window_mean_fill(seq_x, seq_y, s_begin)
 
-        return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
+        return self._emit(index, seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask)
 
     def __len__(self):
         if len(self.valid_indices) < self.pred_len:
@@ -1065,7 +1103,7 @@ class Dataset_MovingQiita(_DatasetMicroBase):
         if self.impute == 'mean_fill':
             seq_x, seq_y = self._window_mean_fill(seq_x, seq_y, s_begin)
 
-        return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
+        return self._emit(index, seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask)
 
     def __len__(self):
         if len(self.valid_indices) < self.pred_len:
@@ -1249,7 +1287,7 @@ class Dataset_MC_Microbiome(_DatasetMicroBase):
         if self.impute == 'mean_fill':
             seq_x, seq_y = self._window_mean_fill(seq_x, seq_y, s_begin)
 
-        return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
+        return self._emit(index, seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask)
 
     def __len__(self):
         if len(self.valid_indices) < self.pred_len:

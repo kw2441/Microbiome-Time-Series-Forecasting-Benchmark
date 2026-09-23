@@ -129,6 +129,7 @@ def get_configs(args=None) -> ExpConfigs:
     parser.add_argument('--patch_len_list', type=int, nargs="+", default=[12, 6], help="list of patch length. Note: you don't have to set --patch_len at the same time.")
     parser.add_argument('--patch_stride', type=int, default=12, help='stride when splitting patches. Originally named as --stride.')
     parser.add_argument('--revin', type=int, default=1, help='RevIN; True 1 False 0')
+    parser.add_argument('--purge_split', type=int, default=0, help='microbiome datasets: drop training windows whose targets reach the first test target (no observation is both a training and a test target); test and validation windows unchanged. True 1 False 0')
     parser.add_argument('--revin_affine', type=int, default=0, help='RevIN-affine; True 1 False 0. Originally named as --affine.')
     parser.add_argument('--use_norm', type=int, default=0, help='Instance normalization for IMTS models; True 1 False 0')
     parser.add_argument('--scale_factor', type=int, default=2, help='scale factor for upsample. Only used in some regular time series forecasting models.')

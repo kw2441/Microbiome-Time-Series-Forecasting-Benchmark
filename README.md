@@ -31,11 +31,18 @@ evaluates four families of forecasting methods:
 
 ## Key design decisions
 
-**Observation-anchored forecasting instances.** Every observed timepoint is a forecast
-origin. Its input is the preceding window of T_in grid steps (`--seq_len`), and its
-targets are the next h observed timepoints (`--pred_len`). Instances are split
-chronologically 80/10/10, so every family is scored on the same observed targets and
-never on an imputed value.
+**Observation-anchored forecasting instances.** Every observed timepoint opens an input
+window spanning T_in (`--seq_len`, in the dataset's own time unit); the forecast origin
+is the end of that window, and the targets are the next h observed timepoints after it
+(`--pred_len`). Instances are split chronologically 80/10/10, so every family is scored
+on the same observed targets and never on an imputed value.
+
+**Purged split (`--purge_split 1`, set in every training script).** The split is taken
+over window starts, so the last training windows can have targets inside the test
+period. Those windows are dropped, so no observation is both a training target and a
+test target (20 windows in 9 of the 111 benchmark settings; a no-op elsewhere).
+Validation and test windows are unchanged. Validation targets can still coincide with
+test targets, which affects early stopping and ARMA's order selection only.
 
 **Compositional validity.** Inputs are renormalized to the simplex, and every forecast
 passes through a clip-and-renormalize projection (`utils/simplex.py`). Trained models
@@ -52,7 +59,36 @@ cannot re-mask them downstream.
 
 **Missing timepoints for zero-shot models.** Zero-shot foundation models run no RevIN,
 so they receive NaN at missing timepoints (`--impute none`) and apply their own
-handling.
+handling (Chronos-2 and TiRex mask them, Moirai-2 imputes a causal mean, TimesFM-2.5
+interpolates).
+
+**Target-aligned zero-shot scoring (`--zs_align_targets`, on by default).** The targets
+are observations, which on a sparse grid can lie many grid steps past the window. A
+zero-shot model therefore forecasts along the grid out to the furthest target and each
+target is read at its own grid offset (`exp/_zs_align.py`), the rule ARMA also follows
+(`compute_arma.py`). Trained MTS models instead emit h compositions scored in order
+against the next h observations.
+
+**Learning-rate schedules.** Each framework keeps its default: Time-Series-Library
+halves the rate every epoch, PyOmniTS holds it for two epochs and then multiplies it by
+0.8 per epoch. `scripts/microbiome/make_lr_sensitivity_scripts.py` retrains four MTS
+models under the PyOmniTS schedule (`--lradj delayed_step`) to check that this does not
+drive the comparison.
+
+## Analysis
+
+`analysis/build_score_matrix.py` rebuilds the per-setting score matrix from the two
+`results_summary.csv` files that each arm's `analyze_results.py` writes: it enumerates
+the designed settings, keeps the admissible ones (h no larger than the median number of
+observed rows in the training windows), selects each method's reported configuration and
+writes `score_matrix_braycurtis.csv`, `score_matrix_seed_sd.csv`, `settings.csv` and
+`method_families.csv`. `analysis/benchmark_statistics.py` computes the statistics the
+paper reports from those files.
+
+```bash
+python analysis/build_score_matrix.py      # paths default to $BENCHMARK_ROOT / $DATA_ROOT
+python analysis/benchmark_statistics.py
+```
 
 ## Data
 

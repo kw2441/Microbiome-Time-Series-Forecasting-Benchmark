@@ -30,6 +30,9 @@ class Model(nn.Module):
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
+        # Steps to forecast: out to the furthest target offset under --zs_align_targets
+        # (exp/_zs_align.py), else pred_len.
+        self.horizon = getattr(configs, 'zs_horizon', None) or configs.pred_len
         # Let the model see the real missingness pattern when nothing was filled.
         self.keep_nan = getattr(configs, 'impute', '') == 'none'
 
@@ -44,12 +47,12 @@ class Model(nn.Module):
             series = torch.nan_to_num(series, nan=0.0)
 
         # Second return is the *median* (quantiles[..., index(0.5)]), not the mean.
-        quantiles, median = self.model.forecast(series, prediction_length=self.pred_len)
+        quantiles, median = self.model.forecast(series, prediction_length=self.horizon)
         median = median.to(x_enc.device)
 
         # (B*C, horizon) -> (B, pred_len, C). The returned horizon is a multiple of
         # output_patch_size (32), so slice back down to pred_len.
-        dec_out = median.reshape(B, C, -1)[..., :self.pred_len].permute(0, 2, 1)
+        dec_out = median.reshape(B, C, -1)[..., :self.horizon].permute(0, 2, 1)
         return dec_out
 
     def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):

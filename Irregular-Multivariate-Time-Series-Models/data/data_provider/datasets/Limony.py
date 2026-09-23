@@ -108,6 +108,15 @@ class Data(Dataset):
 
         if flag == "train":
             self.sample_index = sample_index_train
+            if getattr(configs, 'purge_split', 0) and len(sample_index_test) and len(sample_index_train):
+                # Drop training windows whose targets reach the first test target, so no
+                # observation is both a training target and a test target. Samples are
+                # ordered by start, so the first test sample holds the earliest test target.
+                # Mirrors Regular-.../micro_loader.py::compute_route_b_windows(purge=1).
+                first_test_target = self.samples[int(sample_index_test[0])]['y_obs_first']
+                keep = torch.tensor([self.samples[int(i)]['y_obs_last'] < first_test_target
+                                     for i in sample_index_train], dtype=torch.bool)
+                self.sample_index = sample_index_train[keep]
         elif flag == "val":
             self.sample_index = sample_index_val
         elif flag == "test":
@@ -295,6 +304,9 @@ class Data(Dataset):
                 'y_mark': y_time_tensor,
                 'y_mask': y_mask,
             }
+            # Observation indices of this window's first/last target, for --purge_split.
+            sample['y_obs_first'] = int(y_indices[0])
+            sample['y_obs_last'] = int(y_indices[-1])
             self.samples.append(sample)
 
             # Move to next starting point (advance by 1 observation)

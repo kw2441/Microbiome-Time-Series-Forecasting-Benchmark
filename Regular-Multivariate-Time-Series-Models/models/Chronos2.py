@@ -19,6 +19,9 @@ class Model(nn.Module):
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
+        # Steps to forecast: out to the furthest target offset under --zs_align_targets
+        # (exp/_zs_align.py), else pred_len.
+        self.horizon = getattr(configs, 'zs_horizon', None) or configs.pred_len
         # Chronos derives its observation mask from isnan(context), so under
         # --impute none we hand it the unfilled window and let it mask internally.
         self.keep_nan = getattr(configs, 'impute', '') == 'none'
@@ -29,7 +32,7 @@ class Model(nn.Module):
 
         B, L, C = x_enc.shape
         x_enc = x_enc.permute(0, 2, 1)
-        quantiles, dec_out = self.model.predict_quantiles(x_enc.cpu().numpy(), prediction_length=self.pred_len, quantile_levels=[0.1, 0.5, 0.9])
+        quantiles, dec_out = self.model.predict_quantiles(x_enc.cpu().numpy(), prediction_length=self.horizon, quantile_levels=[0.1, 0.5, 0.9])
         dec_out = torch.stack(dec_out, dim=0).to(x_enc.device)
         dec_out= dec_out.permute(0, 2, 1)
         return dec_out

@@ -121,6 +121,7 @@ class ExpConfigs:
     patch_stride: int
     revin: int
     revin_affine: int
+    purge_split: int
     use_norm: int
     scale_factor: int
     top_k: int = field(metadata={"sweep": [3, 5]})
