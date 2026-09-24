@@ -192,7 +192,9 @@ def main():
         index=methods, columns=cols)
 
     os.makedirs(a.out_dir, exist_ok=True)
-    mean.rename_axis('method').to_csv(os.path.join(a.out_dir, 'score_matrix_braycurtis.csv'), float_format='%.6f')
+    # 10 significant digits: rank percentiles are computed from this table, and 6-decimal
+    # rounding manufactures ties that can reorder near-tied methods.
+    mean.rename_axis('method').to_csv(os.path.join(a.out_dir, 'score_matrix_braycurtis.csv'), float_format='%.10g')
     # Full precision: the SDs are compared against margins of the same order.
     sd.rename_axis('method').to_csv(os.path.join(a.out_dir, 'score_matrix_seed_sd.csv'), float_format='%.10g')
     nseeds.rename_axis('method').to_csv(os.path.join(a.out_dir, 'score_matrix_n_runs.csv'))

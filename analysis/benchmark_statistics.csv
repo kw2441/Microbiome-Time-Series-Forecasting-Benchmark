@@ -1,8 +1,8 @@
 quantity,value
 rank of MeanForecast (of 33),15
 mean rank percentile of MeanForecast,0.414
-rank of ARMA (of 33),14
-mean rank percentile of ARMA,0.392
+rank of ARMA (of 33),13
+mean rank percentile of ARMA,0.393
 rank of tPatchGNN (of 33),1
 mean rank percentile of tPatchGNN,0.243
 rank of GRU-D (of 33),2
@@ -12,7 +12,7 @@ mean rank percentile of Warpformer,0.273
 rank of MC-prediction (of 33),12
 mean rank percentile of MC-prediction,0.388
 rank of MicroProphet (of 33),28
-mean rank percentile of MicroProphet,0.69
+mean rank percentile of MicroProphet,0.689
 fitted/pretrained methods beating MeanForecast in >50%,13 of 29
 fitted/pretrained methods beating ARMA in >50%,8 of 29
 methods beating both in >50%,['tPatchGNN']
@@ -26,13 +26,13 @@ ARMA wins,31
 best-of-others improvement over MeanForecast: median / IQR (%),"(8.4, 3.2, 13.1)"
 settings where no method improves on MeanForecast by >1% (%),10.8
 settings where MeanForecast is best,"['SPOT particle 16S|48|10', 'SPOT chloroplast 16S|24|5', 'SPOT chloroplast 16S|24|10', 'SPOT chloroplast 16S|36|10', 'SPOT chloroplast 16S|48|5']"
-median 1st-2nd margin,0.0015620000000000078
-margin as % of winner error (median),1.16
+median 1st-2nd margin,0.0015615060999999986
+margin as % of winner error (median),1.15
 "median seed-to-seed SD (trained, 5 seeds)",0.0028960081435000003
 settings with margin below median seed SD (%),67.6
 median methods within one seed SD of the winner,3.0
-family median of mean rank percentile,"{'IMTS': 0.37, 'MTS': 0.646, 'Foundation': 0.416}"
-backbone median of mean rank percentile,"{'Attention': 0.684, 'Convolutional': 0.632, 'Graph NN': 0.388, 'Linear / MLP': 0.363, 'State space': 0.615}"
+family median of mean rank percentile,"{'IMTS': 0.37, 'MTS': 0.644, 'Foundation': 0.416}"
+backbone median of mean rank percentile,"{'Attention': 0.684, 'Convolutional': 0.631, 'Graph NN': 0.388, 'Linear / MLP': 0.363, 'State space': 0.615}"
 series where IMTS has the best family median,8 of 12
 series where IMTS family median beats MTS,12 of 12
 "Spearman rho with MeanForecast (MC-prediction, DLinear, TSMixer)","(0.88, 0.75, -0.64)"
