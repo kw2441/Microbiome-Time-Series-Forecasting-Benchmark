@@ -41,7 +41,6 @@ for seq_len in 15 30 180 360; do
 for pred_len in 3 5 10; do
 label_len=$((seq_len / 2))
 python -u run.py \
-  --purge_split 1 \
   --task_name long_term_forecast \
   --is_training 1 \
   --root_path $dataset_root_path \

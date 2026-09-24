@@ -42,7 +42,6 @@ dataset_name=SPOT
 for seq_len in 12 24 36 48; do
 for pred_len in 3 5 10; do
     $launch_command main.py \
-      --purge_split 1 \
         --is_training 1 \
         --loss "BrayCurtisLoss" \
         --patch_len 6 \

@@ -1,0 +1,124 @@
+setting,series,T_in,h,train_windows,median_observed_rows,admissible
+limony Kingdom|30|3,limony Kingdom,30,3,344,5.0,True
+limony Kingdom|30|5,limony Kingdom,30,5,344,5.0,True
+limony Kingdom|30|10,limony Kingdom,30,10,338,5.0,False
+limony Kingdom|180|3,limony Kingdom,180,3,337,13.0,True
+limony Kingdom|180|5,limony Kingdom,180,5,336,13.0,True
+limony Kingdom|180|10,limony Kingdom,180,10,314,12.0,True
+limony Kingdom|360|3,limony Kingdom,360,3,312,32.0,True
+limony Kingdom|360|5,limony Kingdom,360,5,312,32.0,True
+limony Kingdom|360|10,limony Kingdom,360,10,310,32.0,True
+limony Phylum|30|3,limony Phylum,30,3,344,5.0,True
+limony Phylum|30|5,limony Phylum,30,5,344,5.0,True
+limony Phylum|30|10,limony Phylum,30,10,338,5.0,False
+limony Phylum|180|3,limony Phylum,180,3,337,13.0,True
+limony Phylum|180|5,limony Phylum,180,5,336,13.0,True
+limony Phylum|180|10,limony Phylum,180,10,314,12.0,True
+limony Phylum|360|3,limony Phylum,360,3,312,32.0,True
+limony Phylum|360|5,limony Phylum,360,5,312,32.0,True
+limony Phylum|360|10,limony Phylum,360,10,310,32.0,True
+limony Class|30|3,limony Class,30,3,344,5.0,True
+limony Class|30|5,limony Class,30,5,344,5.0,True
+limony Class|30|10,limony Class,30,10,338,5.0,False
+limony Class|180|3,limony Class,180,3,337,13.0,True
+limony Class|180|5,limony Class,180,5,336,13.0,True
+limony Class|180|10,limony Class,180,10,314,12.0,True
+limony Class|360|3,limony Class,360,3,312,32.0,True
+limony Class|360|5,limony Class,360,5,312,32.0,True
+limony Class|360|10,limony Class,360,10,310,32.0,True
+limony Order|30|3,limony Order,30,3,344,5.0,True
+limony Order|30|5,limony Order,30,5,344,5.0,True
+limony Order|30|10,limony Order,30,10,338,5.0,False
+limony Order|180|3,limony Order,180,3,337,13.0,True
+limony Order|180|5,limony Order,180,5,336,13.0,True
+limony Order|180|10,limony Order,180,10,314,12.0,True
+limony Order|360|3,limony Order,360,3,312,32.0,True
+limony Order|360|5,limony Order,360,5,312,32.0,True
+limony Order|360|10,limony Order,360,10,310,32.0,True
+limony Family|30|3,limony Family,30,3,344,5.0,True
+limony Family|30|5,limony Family,30,5,344,5.0,True
+limony Family|30|10,limony Family,30,10,338,5.0,False
+limony Family|180|3,limony Family,180,3,337,13.0,True
+limony Family|180|5,limony Family,180,5,336,13.0,True
+limony Family|180|10,limony Family,180,10,314,12.0,True
+limony Family|360|3,limony Family,360,3,312,32.0,True
+limony Family|360|5,limony Family,360,5,312,32.0,True
+limony Family|360|10,limony Family,360,10,310,32.0,True
+East Sound|12|3,East Sound,12,3,97,3.0,True
+East Sound|12|5,East Sound,12,5,96,3.0,False
+East Sound|12|10,East Sound,12,10,92,3.0,False
+East Sound|24|3,East Sound,24,3,96,6.0,True
+East Sound|24|5,East Sound,24,5,94,6.0,True
+East Sound|24|10,East Sound,24,10,89,6.0,False
+East Sound|36|3,East Sound,36,3,93,9.0,True
+East Sound|36|5,East Sound,36,5,91,9.0,True
+East Sound|36|10,East Sound,36,10,88,9.0,False
+East Sound|48|3,East Sound,48,3,90,12.0,True
+East Sound|48|5,East Sound,48,5,88,12.0,True
+East Sound|48|10,East Sound,48,10,85,12.0,True
+SPOT free-living 16S|12|3,SPOT free-living 16S,12,3,96,11.0,True
+SPOT free-living 16S|12|5,SPOT free-living 16S,12,5,96,11.0,True
+SPOT free-living 16S|12|10,SPOT free-living 16S,12,10,92,11.0,True
+SPOT free-living 16S|24|3,SPOT free-living 16S,24,3,89,22.0,True
+SPOT free-living 16S|24|5,SPOT free-living 16S,24,5,88,22.0,True
+SPOT free-living 16S|24|10,SPOT free-living 16S,24,10,84,22.0,True
+SPOT free-living 16S|36|3,SPOT free-living 16S,36,3,80,34.0,True
+SPOT free-living 16S|36|5,SPOT free-living 16S,36,5,79,34.0,True
+SPOT free-living 16S|36|10,SPOT free-living 16S,36,10,74,34.0,True
+SPOT free-living 16S|48|3,SPOT free-living 16S,48,3,71,44.0,True
+SPOT free-living 16S|48|5,SPOT free-living 16S,48,5,69,44.0,True
+SPOT free-living 16S|48|10,SPOT free-living 16S,48,10,64,44.0,True
+SPOT particle 16S|12|3,SPOT particle 16S,12,3,79,8.0,True
+SPOT particle 16S|12|5,SPOT particle 16S,12,5,77,8.0,True
+SPOT particle 16S|12|10,SPOT particle 16S,12,10,72,8.0,False
+SPOT particle 16S|24|3,SPOT particle 16S,24,3,69,15.0,True
+SPOT particle 16S|24|5,SPOT particle 16S,24,5,67,15.0,True
+SPOT particle 16S|24|10,SPOT particle 16S,24,10,64,15.0,True
+SPOT particle 16S|36|3,SPOT particle 16S,36,3,59,24.0,True
+SPOT particle 16S|36|5,SPOT particle 16S,36,5,59,24.0,True
+SPOT particle 16S|36|10,SPOT particle 16S,36,10,58,23.5,True
+SPOT particle 16S|48|3,SPOT particle 16S,48,3,55,32.0,True
+SPOT particle 16S|48|5,SPOT particle 16S,48,5,53,32.0,True
+SPOT particle 16S|48|10,SPOT particle 16S,48,10,48,31.0,True
+SPOT chloroplast 16S|12|3,SPOT chloroplast 16S,12,3,79,8.0,True
+SPOT chloroplast 16S|12|5,SPOT chloroplast 16S,12,5,77,8.0,True
+SPOT chloroplast 16S|12|10,SPOT chloroplast 16S,12,10,72,8.0,False
+SPOT chloroplast 16S|24|3,SPOT chloroplast 16S,24,3,69,15.0,True
+SPOT chloroplast 16S|24|5,SPOT chloroplast 16S,24,5,67,15.0,True
+SPOT chloroplast 16S|24|10,SPOT chloroplast 16S,24,10,64,15.0,True
+SPOT chloroplast 16S|36|3,SPOT chloroplast 16S,36,3,59,24.0,True
+SPOT chloroplast 16S|36|5,SPOT chloroplast 16S,36,5,59,24.0,True
+SPOT chloroplast 16S|36|10,SPOT chloroplast 16S,36,10,58,23.5,True
+SPOT chloroplast 16S|48|3,SPOT chloroplast 16S,48,3,55,32.0,True
+SPOT chloroplast 16S|48|5,SPOT chloroplast 16S,48,5,53,32.0,True
+SPOT chloroplast 16S|48|10,SPOT chloroplast 16S,48,10,48,31.0,True
+SPOT euk. 18S|12|3,SPOT euk. 18S,12,3,72,7.0,True
+SPOT euk. 18S|12|5,SPOT euk. 18S,12,5,72,7.0,True
+SPOT euk. 18S|12|10,SPOT euk. 18S,12,10,66,7.0,False
+SPOT euk. 18S|24|3,SPOT euk. 18S,24,3,64,13.5,True
+SPOT euk. 18S|24|5,SPOT euk. 18S,24,5,63,13.0,True
+SPOT euk. 18S|24|10,SPOT euk. 18S,24,10,57,13.0,True
+SPOT euk. 18S|36|3,SPOT euk. 18S,36,3,55,21.0,True
+SPOT euk. 18S|36|5,SPOT euk. 18S,36,5,55,21.0,True
+SPOT euk. 18S|36|10,SPOT euk. 18S,36,10,53,21.0,True
+SPOT euk. 18S|48|3,SPOT euk. 18S,48,3,49,28.0,True
+SPOT euk. 18S|48|5,SPOT euk. 18S,48,5,48,28.0,True
+SPOT euk. 18S|48|10,SPOT euk. 18S,48,10,45,28.0,True
+F4_Tongue|15|3,F4_Tongue,15,3,95,14.0,True
+F4_Tongue|15|5,F4_Tongue,15,5,95,14.0,True
+F4_Tongue|15|10,F4_Tongue,15,10,94,14.0,True
+F4_Tongue|30|3,F4_Tongue,30,3,88,20.5,True
+F4_Tongue|30|5,F4_Tongue,30,5,88,20.5,True
+F4_Tongue|30|10,F4_Tongue,30,10,83,20.0,True
+M3_Tongue|15|3,M3_Tongue,15,3,293,14.0,True
+M3_Tongue|15|5,M3_Tongue,15,5,293,14.0,True
+M3_Tongue|15|10,M3_Tongue,15,10,282,14.0,True
+M3_Tongue|30|3,M3_Tongue,30,3,288,27.0,True
+M3_Tongue|30|5,M3_Tongue,30,5,286,27.0,True
+M3_Tongue|30|10,M3_Tongue,30,10,272,27.0,True
+M3_Tongue|180|3,M3_Tongue,180,3,177,164.0,True
+M3_Tongue|180|5,M3_Tongue,180,5,176,163.5,True
+M3_Tongue|180|10,M3_Tongue,180,10,159,160.0,True
+M3_Tongue|360|3,M3_Tongue,360,3,51,314.0,True
+M3_Tongue|360|5,M3_Tongue,360,5,49,314.0,True
+M3_Tongue|360|10,M3_Tongue,360,10,37,314.0,True

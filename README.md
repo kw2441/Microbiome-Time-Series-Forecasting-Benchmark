@@ -8,7 +8,8 @@ test period, and constrains every forecast to a valid community composition. It
 evaluates four families of forecasting methods:
 
 - **IMTS methods** (irregular multivariate time series) read the raw observations
-  together with their timestamps and the query times, via a fork of **PyOmniTS**.
+  together with their timestamps and, except Warpformer and TimeCHEAT, the query times,
+  via a fork of **PyOmniTS**.
 - **MTS methods** (regular multivariate time series) read an imputed regular grid.
   They span linear/MLP, graph, state-space, convolutional and attention-based
   backbones, including the two microbiome-specific models MC-prediction and
@@ -37,13 +38,6 @@ is the end of that window, and the targets are the next h observed timepoints af
 (`--pred_len`). Instances are split chronologically 80/10/10, so every family is scored
 on the same observed targets and never on an imputed value.
 
-**Purged split (`--purge_split 1`, set in every training script).** The split is taken
-over window starts, so the last training windows can have targets inside the test
-period. Those windows are dropped, so no observation is both a training target and a
-test target (20 windows in 9 of the 111 benchmark settings; a no-op elsewhere).
-Validation and test windows are unchanged. Validation targets can still coincide with
-test targets, which affects early stopping and ARMA's order selection only.
-
 **Compositional validity.** Inputs are renormalized to the simplex, and every forecast
 passes through a clip-and-renormalize projection (`utils/simplex.py`). Trained models
 learn through it end-to-end under a Bray-Curtis loss (`--loss bray_curtis`); zero-shot
@@ -68,12 +62,6 @@ zero-shot model therefore forecasts along the grid out to the furthest target an
 target is read at its own grid offset (`exp/_zs_align.py`), the rule ARMA also follows
 (`compute_arma.py`). Trained MTS models instead emit h compositions scored in order
 against the next h observations.
-
-**Learning-rate schedules.** Each framework keeps its default: Time-Series-Library
-halves the rate every epoch, PyOmniTS holds it for two epochs and then multiplies it by
-0.8 per epoch. `scripts/microbiome/make_lr_sensitivity_scripts.py` retrains four MTS
-models under the PyOmniTS schedule (`--lradj delayed_step`) to check that this does not
-drive the comparison.
 
 ## Analysis
 
