@@ -26,3 +26,6 @@ Irregular-Multivariate-Time-Series-Models/configs/
 
 # Ad-hoc reruns of walltime-truncated jobs; not part of the release.
 Regular-Multivariate-Time-Series-Models/scripts/microbiome/mrevin_missing/
+Irregular-Multivariate-Time-Series-Models/scripts/missing_reruns/
+Irregular-Multivariate-Time-Series-Models/scripts/*/simplex_rerun/
+Regular-Multivariate-Time-Series-Models/scripts/microbiome/make_mrevin_missing_scripts.py
