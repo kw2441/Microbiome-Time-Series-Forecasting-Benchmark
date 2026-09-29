@@ -30,7 +30,7 @@ Protocol (rewritten 2026-08-13 — replaces the hand-rolled numpy estimator):
 
     This replaces summed-AICc selection, which (a) measures in-sample fit rather
     than forecast skill and (b) saturated at the grid maximum on every many-taxa
-    dataset (Chrismas 24/24, Limony 69/84 cells chose the largest order offered).
+    dataset (Limony 69/84 cells chose the largest order offered).
 
   * TARGETS AT THEIR TRUE GRID OFFSET.  Route B targets are the next pred_len
     *observed* rows, which on a padded grid sit an irregular number of grid
@@ -128,14 +128,9 @@ DatasetConfig = namedtuple(
 _DATASET_CSV_MAP: dict[str, DatasetConfig] = {
     # EastSound
     'EastSound_RelAbund': DatasetConfig(
-        # hourly-padded grid: seq_len rows = seq_len hours (matches neural unit);
-        # ~4-hourly obs on a 1h grid → ~25% observed, so min_obs_frac < 0.25.
-        'Metagenomics_Sci_Data/mts_preprocessed.csv', 1, 36, 10, 0.1),
-    'EastSound_RelAbund_4h': DatasetConfig(
-        # Original 4-hourly padded grid (pre-2026-06 repad, kept as *_4h_backup).
-        # In _DEFAULT_SKIP: _SEQ_PRED_BY_TOP['EastSound'] is in hours on the
-        # hourly grid, so running seq_len=12/24 here would mean 48/96 h, not
-        # 12/24 h.  Select it explicitly with --dataset-names + --seq-lens 3 6.
+        # The 4-hourly padded grid the MTS arm reads (132 rows, 128 observed).
+        # Windows are quoted in hours and divided by _UNITS_PER_ROW into rows,
+        # exactly as Time-Series-Library's micro_loader does.
         'Metagenomics_Sci_Data/mts_preprocessed_4h_backup.csv', 1, 9, 10, 0.3),
 
     # SPOT (4 communities)
@@ -172,17 +167,11 @@ _DATASET_CSV_MAP: dict[str, DatasetConfig] = {
         'moving_qiita/split_by_host_site_relative_abundance/padded/M3_Tongue_otu_table_padded.csv',
         2, 36, 10, 0.3),
 
-    # Chrismas (2 taxonomy levels) — daily-padded, ~weekly/monthly actual sampling.
-    'Chrismas_Genus_RelAbund': DatasetConfig(
-        'chrismas_et_al_2023/mts_preprocessed/Genus_table.csv', 1, 360, 3, 0.05),
-    'Chrismas_Species_RelAbund': DatasetConfig(
-        'chrismas_et_al_2023/mts_preprocessed/Species_table.csv', 1, 360, 3, 0.05),
 }
 
 # Top-level results folder for each dataset (must match storage/results layout).
 _TOP_DATASET: dict[str, str] = {
     'EastSound_RelAbund':                          'EastSound',
-    'EastSound_RelAbund_4h':                       'EastSound',
     'SPOT_Eukaryotic_RelAbund':                    'SPOT',
     'SPOT_FreelivingProkaryotic_RelAbund':          'SPOT',
     'SPOT_ParticleAssociatedProkaryotic_RelAbund':  'SPOT',
@@ -196,23 +185,23 @@ _TOP_DATASET: dict[str, str] = {
     'Limony_Species_standard_RelAbund':            'Limony',
     'moving_tongue_F4_Tongue_RelAbund':            'moving_tongue',
     'moving_tongue_M3_Tongue_RelAbund':            'moving_tongue',
-    'Chrismas_Genus_RelAbund':                     'Chrismas',
-    'Chrismas_Species_RelAbund':                   'Chrismas',
 }
 
 # (seq_len, pred_len) windows to evaluate per family — identical to the neural
 # scripts (scripts/<Model>/<dataset>.sh), so ARMA lines up cell-for-cell.
 _SEQ_PRED_BY_TOP: dict[str, list[tuple[int, int]]] = {
-    'Chrismas':      [(s, p) for s in (15, 30, 180, 360) for p in (3, 5, 10)],
     'Limony':        [(s, p) for s in (15, 30, 180, 360) for p in (3, 5, 10)],
     'moving_tongue': [(s, p) for s in (15, 30, 180, 360) for p in (3, 5, 10)],
-    'EastSound':     [(s, p) for s in (12, 24)           for p in (3, 5, 10)],
-    'SPOT':          [(s, p) for s in (12, 24)           for p in (3, 5, 10)],
+    'EastSound':     [(s, p) for s in (12, 24, 36, 48)   for p in (3, 5, 10)],
+    'SPOT':          [(s, p) for s in (12, 24, 36, 48)   for p in (3, 5, 10)],
 }
 
-# Datasets skipped unless named explicitly via --dataset-names, because the
-# family's _SEQ_PRED_BY_TOP grid is in the wrong unit for them.
-_DEFAULT_SKIP = {'EastSound_RelAbund_4h'}
+# Datasets skipped unless named explicitly via --dataset-names.
+_DEFAULT_SKIP: set[str] = set()
+
+# Window units per grid row.  _SEQ_PRED_BY_TOP quotes windows in each dataset's
+# own time unit, as the neural scripts do; East Sound's grid step is 4 hours.
+_UNITS_PER_ROW: dict[str, int] = {'EastSound_RelAbund': 4}
 
 
 # ---------------------------------------------------------------------------
@@ -422,10 +411,14 @@ def _run_cell(
     dataset_name, cfg, top_dataset, data_root,
     seq_len, pred_len, orders, d,
     results_dir, eval_ts, n_eval_steps, n_jobs, force,
+    seq_label=None,
 ):
     ds = _load_dataset(series, n_rows, obs_rows, seq_len, pred_len)
     if ds is None:
         return
+    if seq_label is not None:
+        # name the cell in the dataset's own unit, as the neural runs do
+        ds['seq_pred'] = f"{seq_label}_{pred_len}"
 
     seq_pred = ds['seq_pred']
     arma_seq_dir = results_dir / top_dataset / f"ARMA_{dataset_name}" / seq_pred
@@ -634,11 +627,13 @@ def compute_and_save_arma(
             pred_lens = sorted({p for _, p in pairs})
             pairs = [(s, p) for s in seq_lens for p in pred_lens]
 
+        units = _UNITS_PER_ROW.get(dataset_name, 1)
         for seq_len, pred_len in pairs:
             _run_cell(
                 series=series, n_rows=n_rows, obs_rows=obs_rows,
                 dataset_name=dataset_name, cfg=cfg, top_dataset=top_dataset,
-                data_root=data_root, seq_len=seq_len, pred_len=pred_len,
+                data_root=data_root, seq_len=seq_len // units, pred_len=pred_len,
+                seq_label=seq_len,
                 orders=orders, d=d, results_dir=results_dir, eval_ts=eval_ts,
                 n_eval_steps=n_eval_steps, n_jobs=n_jobs, force=force,
             )
@@ -659,7 +654,7 @@ def main():
     parser.add_argument("--results-dir", default=str(script_dir / "storage" / "results"))
     parser.add_argument("--data-root-dir", default=str(script_dir.parent / "Data"))
     parser.add_argument("--datasets", nargs="+",
-                        default=["EastSound", "Limony", "SPOT", "moving_tongue", "Chrismas"],
+                        default=["EastSound", "Limony", "SPOT", "moving_tongue"],
                         help="Dataset family names to process")
     parser.add_argument("--dataset-names", nargs="+", default=None,
                         help="Restrict to these exact _DATASET_CSV_MAP keys")

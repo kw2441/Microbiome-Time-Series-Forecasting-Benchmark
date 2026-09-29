@@ -19,8 +19,9 @@
 # with statsmodels (exact MLE, intercept, enforced stationarity), evaluated at the
 # same (seq_len, pred_len) cells as the neural scripts (_SEQ_PRED_BY_TOP in
 # compute_arma.py):
-#   Chrismas / Limony / moving_tongue : seq_len {15,30,180,360} x pred {3,5,10}
-#   EastSound / SPOT                  : seq_len {12,24}         x pred {3,5,10}
+#   Limony / moving_tongue : seq_len {15,30,180,360} days x pred {3,5,10}
+#   EastSound              : seq_len {12,24,36,48} hours (4-hourly grid) x pred {3,5,10}
+#   SPOT                   : seq_len {12,24,36,48} months x pred {3,5,10}
 #
 # Missing observations are NOT imputed: the state-space Kalman filter consumes
 # them directly. Each taxon's (p,q) is chosen independently by forecast MAE on the
@@ -48,7 +49,7 @@ export MKL_NUM_THREADS=1
 python compute_arma.py \
     --results-dir storage/results \
     --data-root-dir "$DATA_ROOT" \
-    --datasets EastSound SPOT Chrismas Limony moving_tongue \
+    --datasets EastSound SPOT Limony moving_tongue \
     --p-max 2 --q-max 2 --d 0 \
     --n-eval-steps 10 \
     --n-jobs "${SLURM_CPUS_PER_TASK:-8}"
