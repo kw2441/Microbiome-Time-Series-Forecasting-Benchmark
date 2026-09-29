@@ -23,3 +23,6 @@ __pycache__/
 # was invoked with and are never read back into it (configs come from argparse), so
 # they are run output like storage/ and the SLURM logs -- and they embed site paths.
 Irregular-Multivariate-Time-Series-Models/configs/
+
+# Ad-hoc reruns of walltime-truncated jobs; not part of the release.
+Regular-Multivariate-Time-Series-Models/scripts/microbiome/mrevin_missing/

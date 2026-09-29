@@ -53,8 +53,10 @@ cannot re-mask them downstream.
 
 **Missing timepoints for zero-shot models.** Zero-shot foundation models run no RevIN,
 so they receive NaN at missing timepoints (`--impute none`) and apply their own
-handling (Chronos-2 and TiRex mask them, Moirai-2 imputes a causal mean, TimesFM-2.5
-interpolates).
+handling (Chronos-2, TiRex and Moirai-2 read an observation mask, Moirai-2 also imputes a
+causal mean, and TimesFM-2.5 interpolates). Moirai-2's released `predict()` applies that
+imputation along the wrong array axis and sets every gap to zero, so the wrapper imputes
+each series itself (`models/Moirai.py`).
 
 **Target-aligned zero-shot scoring (`--zs_align_targets`, on by default).** The targets
 are observations, which on a sparse grid can lie many grid steps past the window. A
@@ -80,8 +82,7 @@ python analysis/benchmark_statistics.py
 
 ## Data
 
-`Data/` holds each dataset in raw and preprocessed form, with the scripts that
-preprocess it:
+`Data/` holds the preprocessed tables that the benchmark reads for each dataset:
 
 | Folder | Dataset | Source |
 |---|---|---|
