@@ -67,18 +67,21 @@ against the next h observations.
 
 ## Analysis
 
-`analysis/build_score_matrix.py` rebuilds the per-setting score matrix from the two
-`results_summary.csv` files that each arm's `analyze_results.py` writes: it enumerates
-the designed settings, keeps the admissible ones (h no larger than the median number of
-observed rows in the training windows), selects each method's reported configuration and
-writes `score_matrix_braycurtis.csv`, `score_matrix_seed_sd.csv`, `settings.csv` and
-`method_families.csv`. `analysis/benchmark_statistics.py` computes the statistics the
-paper reports from those files.
+`analysis/` holds the per-setting scores and the statistics the paper reports. A setting
+is `series|T_in|h`; it is admissible when h is no larger than the median number of
+observed rows in the training windows.
 
-```bash
-python analysis/build_score_matrix.py      # paths default to $BENCHMARK_ROOT / $DATA_ROOT
-python analysis/benchmark_statistics.py
-```
+| File | Contents |
+|---|---|
+| `score_matrix_braycurtis.csv` | Bray-Curtis dissimilarity (mean over seeds), 33 methods × 111 admissible settings |
+| `score_matrix_braycurtis_genus_species.csv` | The same for the 16 limony Genus and Species settings, reported separately |
+| `score_matrix_seed_sd.csv` | Seed-to-seed standard deviation of each five-seed cell |
+| `score_matrix_n_runs.csv` | Number of runs (seeds) per cell |
+| `settings.csv` | All 123 designed settings, with training windows, median observed rows and admissibility |
+| `method_families.csv` | Family of each method |
+| `method_summary.csv` | Per-method rank, rank percentile and win rates against MeanForecast and ARMA |
+| `series_summary.csv` | Per-series errors of MeanForecast and GRU-D, and the field median |
+| `benchmark_statistics.csv` | The statistics reported in the paper |
 
 ## Data
 
