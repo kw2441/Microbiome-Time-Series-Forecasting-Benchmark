@@ -1,4 +1,4 @@
-# Run outputs: training runs, checkpoints, SLURM logs, derived analysis artefacts.
+# Run outputs: training runs, checkpoints, SLURM logs, analysis artefacts
 storage/
 storage_cache/
 storage_smoke/
@@ -7,24 +7,17 @@ scripts/**/logs/
 *.out
 *.err
 
-# Per-task metric logs appended by the experiment loops (result_zero_shot_forecast.txt,
-# result_long_term_forecast.txt, ...). These are run output, not code: they grow with
-# every sweep and would conflict on every merge. Matched by pattern rather than by name
-# so a newly added task cannot silently start publishing its numbers -- which is how
-# result_zero_shot_forecast.txt came to be tracked, the upstream .gitignore having
-# listed only the two task names that existed when it was written.
+# Per-task metric logs (run output)
 result_*.txt
 
 __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 
-# Per-run config records written by PyOmniTS utils/configs.py. They record what a run
-# was invoked with and are never read back into it (configs come from argparse), so
-# they are run output like storage/ and the SLURM logs -- and they embed site paths.
+# Per-run config records written by PyOmniTS utils/configs.py (run output)
 Irregular-Multivariate-Time-Series-Models/configs/
 
-# Ad-hoc reruns of walltime-truncated jobs; not part of the release.
+# One-off rerun scripts, not part of the release
 Regular-Multivariate-Time-Series-Models/scripts/microbiome/mrevin_missing/
 Irregular-Multivariate-Time-Series-Models/scripts/missing_reruns/
 Irregular-Multivariate-Time-Series-Models/scripts/*/simplex_rerun/

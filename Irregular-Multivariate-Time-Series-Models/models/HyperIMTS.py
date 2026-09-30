@@ -197,12 +197,7 @@ class Model(nn.Module):
                 ], dim=-1)
             ).squeeze(-1)
             if exp_stage in ["train", "val"]:
-                # Do NOT project here. pred is flattened (B, N_obs), so RevIN
-                # denorm in Exp_Main is shape-guarded away — projecting now would
-                # clip-renormalise in normalized (zero-mean) space, clamping ~half
-                # the entries to 0 with no gradient. Hand the observation indices
-                # to Exp_Main instead, which denormalizes per observation and then
-                # projects, matching the order dense models get.
+                # Don't project here: Exp_Main denormalises per observation first, then projects.
                 return {
                     "pred": pred_flattened,
                     "true": y_L_flattened,

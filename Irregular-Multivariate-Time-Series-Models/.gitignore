@@ -69,10 +69,10 @@ coverage.xml
 docs/_build/
 models/CSDI/noise
 
-# --- benchmark fork: derived analysis outputs are not published ---
+# Analysis outputs (not published)
 analysis_results/
 
-# SLURM job logs are run output, not code -- ~100 MB of .out/.err per arm.
+# SLURM job logs
 scripts/**/logs/
 *.out
 *.err

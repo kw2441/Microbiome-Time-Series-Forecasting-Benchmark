@@ -4,11 +4,7 @@ from torch import Tensor
 
 
 class MaskedDivMean(nn.Module):
-    """
-    Per-window mean normalization, consistent with MaskedRevIN.
-    Computes per-feature means over observed time steps, divides input by them
-    (norm), and multiplies back (denorm). Stores statistics from 'norm' call.
-    """
+    """Per-window mean scaling over observed steps, consistent with MaskedRevIN."""
     def __init__(self, num_features: int, eps: float = 1e-8):
         super().__init__()
         self.num_features = num_features
@@ -37,12 +33,7 @@ class MaskedDivMean(nn.Module):
 
 
 class MaskedRevIN(nn.Module):
-    """
-    Reversible instance normalization for IMTS data.
-    Computes per-channel statistics only over observed positions (mask==1).
-    Falls back to standard mean/std when no mask is provided.
-    No learnable affine parameters — pure instance normalization.
-    """
+    """RevIN with statistics over observed positions only; no affine parameters."""
     def __init__(self, num_features: int, eps: float = 1e-5):
         super().__init__()
         self.num_features = num_features

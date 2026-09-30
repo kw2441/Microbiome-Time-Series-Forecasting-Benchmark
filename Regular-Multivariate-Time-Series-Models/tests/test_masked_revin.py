@@ -1,11 +1,4 @@
-"""Unit tests for the mask-aware branch of layers.StandardNorm.Normalize.
-
-Run directly:  python tests/test_masked_revin.py
-
-These cover the properties the --mask_revin feature rests on: that the unmasked path
-is untouched, that the masked path makes the --impute fill value irrelevant, and that
-the degenerate windows behave rather than producing NaN.
-"""
+"""Unit tests for the mask-aware branch of layers.StandardNorm.Normalize."""
 import os
 import sys
 
@@ -22,12 +15,7 @@ def _mk(B=8, L=96, C=7, seed=0, dtype=torch.float32):
 
 
 def test_all_ones_mask_matches_unmasked():
-    """An all-ones mask must reproduce the unmasked statistics.
-
-    Not bit-identical: torch.mean/torch.var reduce in a different order from
-    (x*m).sum()/n. Asserting the float64 residual is ~1e-12 while float32 is ~1e-6 is
-    what shows the gap is accumulation order and not a different formula.
-    """
+    """An all-ones mask must reproduce the unmasked statistics (up to summation order)."""
     for dtype, tol in ((torch.float32, 1e-6), (torch.float64, 1e-12)):
         x = _mk(seed=1, dtype=dtype)
         mask = torch.ones(x.shape[0], x.shape[1], 1, dtype=dtype)
@@ -49,14 +37,10 @@ def test_all_ones_mask_matches_unmasked():
 
 
 def test_fill_invariance_is_bitwise():
-    """The value sitting in a masked position must not affect the output at all.
-
-    This is the property that makes --mask_revin runs fill-agnostic, so it is asserted
-    with torch.equal rather than a tolerance: the fill only ever multiplies by zero.
-    """
+    """The value in a masked position must not affect the output (exact equality)."""
     x = _mk(B=4, L=32, C=5, seed=2)
     mask = (torch.rand(4, 32, 1, generator=torch.Generator().manual_seed(3)) > 0.4).float()
-    mask[:, 0, :] = 1.0  # Route B anchors every window on an observed row
+    mask[:, 0, :] = 1.0  # every window is anchored on an observed row
 
     outs = []
     for fill in (0.0, 1e3, -7.5, float(x.mean())):
@@ -73,12 +57,7 @@ def test_fill_invariance_is_bitwise():
 
 
 def test_single_observation_window_is_all_zero():
-    """One observed row => zero variance => the whole normalised window is 0.
-
-    Documented behaviour, not a bug: with a single observation there is no scale to
-    estimate, so the model sees nothing and the denormalised prediction collapses to
-    the window mean.
-    """
+    """One observed row gives zero variance, so the normalised window is all 0."""
     x = _mk(B=2, L=12, C=3, seed=4)
     mask = torch.zeros(2, 12, 1)
     mask[:, 0, :] = 1.0
@@ -109,11 +88,7 @@ def test_all_missing_window_is_finite():
 
 
 def test_unmasked_path_matches_canonical_formula():
-    """Regression guard for TimeMixer / TimeFilter, which call Normalize without a mask.
-
-    Compares against the canonical RevIN formula written out inline, so this fails if
-    the unmasked branch is ever accidentally routed through the masked arithmetic.
-    """
+    """Without a mask the output must match the plain RevIN formula (TimeMixer/TimeFilter)."""
     for affine in (False, True):
         for subtract_last in (False, True):
             x = _mk(B=3, L=24, C=6, seed=6)

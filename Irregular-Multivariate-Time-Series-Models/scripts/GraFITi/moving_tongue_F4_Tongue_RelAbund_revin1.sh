@@ -10,12 +10,10 @@
 #SBATCH --mem=24G
 #SBATCH --gpus-per-task=a40:1
 
-# --- site configuration -------------------------------------------------------
-# Set these once per shell (see README). SBATCH_ACCOUNT is read by sbatch itself.
+# Site configuration (sbatch reads SBATCH_ACCOUNT)
 : "${BENCHMARK_ROOT:?set BENCHMARK_ROOT to the directory containing Irregular-Multivariate-Time-Series-Models/}"
 : "${DATA_ROOT:?set DATA_ROOT to the directory holding the microbiome datasets}"
 : "${PYOMNITS_CONDA_ENV:=pyomnits_v2}"
-# ------------------------------------------------------------------------------
 # Load conda module and activate environment
 module purge
 module load gcc/13.3.0

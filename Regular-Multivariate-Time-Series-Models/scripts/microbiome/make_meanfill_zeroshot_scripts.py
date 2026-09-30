@@ -1,36 +1,8 @@
 #!/usr/bin/env python3
-"""Derive the zero-shot `_mfill` (--impute mean_fill) arm from the `_zfill` scripts.
+"""Derive the zero-shot _mfill (--impute mean_fill) scripts from the _zfill ones.
 
-Usage:
-    python scripts/microbiome/make_meanfill_zeroshot_scripts.py [--dry-run]
-
-Scope: Chronos2 and Moirai only, on EastSound / Limony / MovingQiita / SPOT.
-Each new script is a verbatim copy of the `*_zfill*.sh` it came from, with only
-`zero_fill` -> `mean_fill` and the `zfill` name token -> `mfill`. Copying rather
-than re-deriving is deliberate: every seq_len sweep, --enc_in, --freq, --pred_len,
-SBATCH block and --itr then provably matches the arms it will be compared against.
-
-Why this arm exists, and why only for the zero-shot models:
-    exp_zero_shot_forecasting.py applies no RevIN and does no training -- Chronos2
-    and Moirai consume the raw input window straight from the loader (both models
-    read only x_enc; x_dec is ignored). So for them the imputed value IS the signal,
-    unlike the trained arms where --mask_revin can make the fill irrelevant. zero_fill
-    pulls the filled rows off the simplex toward the origin and forward_fill invents a
-    flat run that reads as real signal; mean_fill instead hands the model that
-    window's own centre, which stays on the simplex (a convex combination of rows
-    that each sum to 1) and adds no trend.
-
-The mean is window-local, not series-level: micro_loader._window_mean_fill recomputes
-it per sampled window over that window's observed rows. See tests/test_mean_fill.py.
-
-Derived from the zfill arm rather than ffill because the two differ only in these
-tokens, and zfill's `zero_fill` -> `mean_fill` is a one-token swap on the semantics
-being replaced.
-
-Naming: zero-shot scripts carry no RevIN variant suffix. These models run no RevIN
-at all, so a `_revin1` tag would name a variant that cannot apply; analyze_results
-already forces variant=None for zero-shot rows, so the suffix-free names land in
-every variant panel exactly as the tagged ones did.
+Usage: python scripts/microbiome/make_meanfill_zeroshot_scripts.py [--dry-run]
+Each script copies its _zfill source with zero_fill -> mean_fill, zfill -> mfill.
 """
 import argparse
 import re
@@ -54,8 +26,7 @@ def is_zero_shot(name: str) -> bool:
 
 def convert(text: str, src_name: str) -> str:
     """Rewrite one script. Raises if an expected marker is missing or extra."""
-    # --impute first: 'zero_fill' contains no 'zfill', so order is not load-bearing,
-    # but doing the semantic swap explicitly keeps the count check meaningful.
+    # Swap the --impute value explicitly so the token count check stays meaningful.
     ipat = re.compile(rf'^(?P<i>[ \t]*)--impute {OLD_IMPUTE}(?P<t>.*)$', re.M)
     out, n = ipat.subn(lambda m: f'{m.group("i")}--impute {NEW_IMPUTE}{m.group("t")}',
                        text, count=0)
@@ -73,11 +44,7 @@ def convert(text: str, src_name: str) -> str:
 
 
 def _flags(script_text: str) -> list:
-    """Flags reachable by the interpreter, after backslash splicing and comments.
-
-    Guards the failure mode that `bash -n` misses: a comment line spliced onto a
-    continued line silently truncates the command.
-    """
+    """Flags the interpreter sees after joining continuations and dropping comments."""
     spliced = script_text.replace('\\\n', ' ')
     out = []
     for line in spliced.splitlines():

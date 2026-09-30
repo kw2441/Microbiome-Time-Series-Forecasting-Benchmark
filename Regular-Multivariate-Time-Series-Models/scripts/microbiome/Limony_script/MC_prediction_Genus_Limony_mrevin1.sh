@@ -10,12 +10,10 @@
 #SBATCH --mem=24G
 #SBATCH --gpus-per-task=a40:1
 
-# --- site configuration -------------------------------------------------------
-# Set these once per shell (see README). SBATCH_ACCOUNT is read by sbatch itself.
+# Site configuration (sbatch reads SBATCH_ACCOUNT)
 : "${BENCHMARK_ROOT:?set BENCHMARK_ROOT to the directory containing Regular-Multivariate-Time-Series-Models/}"
 : "${DATA_ROOT:?set DATA_ROOT to the directory holding the microbiome datasets}"
 : "${TSLIB_CONDA_ENV:=tslib}"
-# ------------------------------------------------------------------------------
 # Load conda module and activate environment
 module purge
 module load gcc/13.3.0
@@ -28,8 +26,7 @@ export PYTHONNOUSERSITE=1
 
 # Set working directory
 cd "$BENCHMARK_ROOT/Regular-Multivariate-Time-Series-Models"
-# Script parameters (data/protocol flags MATCH MicroProphet's sibling script;
-# only the MODEL hyperparameters below differ — this is the fair-comparison axis)
+# Script parameters (only model hyperparameters differ from sibling scripts)
 model_name=MC_prediction
 dataset_root_path=$DATA_ROOT/limony/mts_preprocessed
 dataset_file_name=Genus_Clade_table_standard.csv

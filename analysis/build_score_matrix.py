@@ -1,24 +1,11 @@
-"""Build the benchmark's per-setting score matrix from the two arms' result files.
+"""Build the benchmark's per-setting score matrix from the two arms' results.
 
-A *setting* is one series observed through one input window T_in and scored at one
-horizon h. This script
+Enumerates the designed settings, keeps the admissible ones (h <= median observed
+rows in the training windows), selects each method's reported configuration, and
+writes the Bray-Curtis matrix, the seed SD matrix and a settings table.
 
-  1. enumerates the designed settings (Materials and Methods, Training configuration),
-  2. keeps the admissible ones -- h no larger than the median number of observed rows
-     in the input windows of the training split -- computing that median from the data
-     with the same observation-anchored windowing the loaders use,
-  3. selects, for each of the 33 methods, the result rows of the configuration the
-     paper reports (IMTS: PyOmniTS, RevIN; MTS: Time-Series-Library, mask-aware RevIN;
-     zero-shot: missing values passed through; ARMA and the naive rules: PyOmniTS), and
-  4. writes the Bray-Curtis matrix (methods x settings), the matching seed-to-seed SD
-     matrix, and a settings table.
-
-Inputs are the results_summary.csv files written by each arm's analyze_results.py.
-
-Usage:
-    python analysis/build_score_matrix.py [--tslib-csv PATH] [--pyomnits-csv PATH]
-        [--out-dir PATH] [--with-genus-species]
-Paths default to $BENCHMARK_ROOT (else this repository) and $DATA_ROOT (else ./Data).
+Usage: python analysis/build_score_matrix.py [--tslib-csv PATH] [--pyomnits-csv PATH]
+    [--out-dir PATH] [--with-genus-species]
 """
 import argparse
 import math
@@ -51,7 +38,7 @@ SERIES = {
     'F4_Tongue': ('moving_qiita/split_by_host_site_relative_abundance/padded/F4_Tongue_otu_table_padded.csv', 1, (15, 30)),
     'M3_Tongue': ('moving_qiita/split_by_host_site_relative_abundance/padded/M3_Tongue_otu_table_padded.csv', 1, (15, 30, 180, 360)),
 }
-EXCLUDED = {  # reported separately (Results): limony at the two finest levels
+EXCLUDED = {  # reported separately: limony at the two finest levels
     'limony Genus': ('limony/mts_preprocessed/Genus_Clade_table_standard.csv', 1, (30, 180, 360)),
     'limony Species': ('limony/mts_preprocessed/Species_Tribe_table_standard.csv', 1, (30, 180, 360)),
 }
@@ -83,8 +70,7 @@ FAMILY = {
     **{m: 'Foundation' for m in ['Moirai-2', 'Chronos-2', 'TiRex', 'TimesFM-2.5']},
     **{m: 'Baseline' for m in ['ARMA', 'MeanForecast', 'LastValue', 'SeasonalNaive']},
 }
-# which result rows constitute each family's reported configuration:
-# (results file, dataset-name suffix, eval tag)
+# Rows of each family's reported configuration: (results file, dataset suffix, eval tag)
 VARIANT = {
     'IMTS': ('pyo', r'_RelAbund_norm1$', PYO_TAG),
     'MTS': ('tsl', r'_mrevin1$', TSLIB_TAG),
@@ -104,9 +90,9 @@ def observed_rows(path):
 
 
 def train_window_starts(vi, n_rows, seq_len, pred_len):
-    """Observation-anchored windows and their chronological 80/10/10 split, as in
-    Regular-Multivariate-Time-Series-Models/data_provider/micro_loader.py
-    ::compute_route_b_windows. Returns the training windows' start rows."""
+    """Observation-anchored windows and their 80/10/10 split, as in micro_loader;
+    returns the training windows' start rows.
+    """
     starts = []
     for r in vi:
         if r + seq_len > n_rows:
@@ -192,8 +178,7 @@ def main():
         index=methods, columns=cols)
 
     os.makedirs(a.out_dir, exist_ok=True)
-    # 10 significant digits: rank percentiles are computed from this table, and 6-decimal
-    # rounding manufactures ties that can reorder near-tied methods.
+    # 10 significant digits: rounding creates rank ties.
     mean.rename_axis('method').to_csv(os.path.join(a.out_dir, 'score_matrix_braycurtis.csv'), float_format='%.10g')
     # Full precision: the SDs are compared against margins of the same order.
     sd.rename_axis('method').to_csv(os.path.join(a.out_dir, 'score_matrix_seed_sd.csv'), float_format='%.10g')

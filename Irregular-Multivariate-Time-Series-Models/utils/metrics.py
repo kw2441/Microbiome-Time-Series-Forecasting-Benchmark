@@ -49,8 +49,7 @@ def BrayCurtis(pred, true, mask=None):
     return float(np.nanmean(bc_vals))
 
 def Pearson(pred, true, mask=None):
-    """Pearson r computed on all elements of pred and true flattened into 1-D arrays.
-    If a mask is provided, only valid (non-zero) positions are included."""
+    """Pearson r over all elements; a mask keeps only non-zero positions."""
     p = pred.ravel()
     t = true.ravel()
     if mask is not None:

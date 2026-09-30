@@ -53,47 +53,30 @@ class Exp_Main(Exp_Basic):
             self.revin_layer = MaskedRevIN(num_features=configs.enc_in).to(self.device)
 
     def _simplex_project_outputs(self, outputs: dict) -> dict:
-        """Project outputs['pred'] onto the probability simplex: clamp negatives, L1-normalise."""
+        """Project outputs['pred'] onto the simplex (clamp, L1-normalise)."""
         if "pred" not in outputs:
             return outputs
         pred = outputs["pred"]
-        # Some models (e.g. GraFITi, HyperIMTS) emit a flattened (B, N_obs) pred
-        # during train/val where dim=-1 is the observation axis, not the feature
-        # axis. They hand us the observation indices so the projection can be done
-        # per-timestep over channels — and, crucially, *after* RevIN denorm, which
-        # the shape guard below would otherwise skip for them.
+        # Flattened (B, N_obs) preds (GraFITi, HyperIMTS) are denormalised and projected per timestep.
         if "obs_time_indices" in outputs and "obs_channel_indices" in outputs:
             return self._simplex_project_flattened_outputs(outputs)
-        # L1-normalising over an observation axis would corrupt the training
-        # signal, so only the standard (B, T, C) layout is projected here.
-        # Read the channel count from configs, not self.revin_layer: simplex
-        # projection runs unconditionally but the RevIN layer only exists when
-        # configs.revin is set.
+        # Project only the (B, T, C) layout; C comes from configs (RevIN may be absent).
         if not (pred.ndim == 3 and pred.shape[-1] == self.configs.enc_in):
             return outputs
         pred = pred.clamp(min=0)
         row_sums = pred.sum(dim=-1, keepdim=True)
         num_features = pred.shape[-1]
-        # A timestep whose channels are all non-positive carries no usable
-        # composition; assign it the uniform composition (1/C per channel)
-        # rather than the degenerate all-zero vector (which would not sum to 1).
+        # All-non-positive timesteps get the uniform composition (1/C).
         uniform = pred.new_full(pred.shape, 1.0 / num_features)
         normalized = pred / row_sums.clamp(min=1e-12)
         pred = torch.where(row_sums > 0, normalized, uniform)
         return {**outputs, "pred": pred}
 
     def _simplex_project_flattened_outputs(self, outputs: dict) -> dict:
-        """Denormalize then simplex-project a flattened (B, N_obs) train/val pred.
+        """Denormalise, then simplex-project, a flattened (B, N_obs) train/val pred.
 
-        GraFITi and HyperIMTS return their predictions as a scattered list of
-        (timestep, channel) observations rather than (B, T, C), so
-        _revin_denorm_outputs' shape guard skips them. Clip-and-renormalise in
-        RevIN space is destructive: the normalized targets are ~zero-mean, so
-        roughly half the entries clamp to 0 with zero gradient and whole timesteps
-        fall through to the constant uniform branch. Undo the normalization per
-        observation first — using the channel index of each observation to gather
-        the right RevIN statistics — so clipping happens in the original
-        non-negative abundance space, exactly as it does for dense models.
+        Projecting in RevIN space would clamp about half the entries to 0, so each
+        observation is denormalised with its channel's statistics first.
         """
         pred = outputs["pred"]
         time_indices = outputs["obs_time_indices"].to(torch.int64)
@@ -109,8 +92,7 @@ class Exp_Main(Exp_Basic):
             stdev = self.revin_layer.stdev[:, 0, :].gather(1, channel_indices)
             pred = pred * stdev + mean
             if "true" in outputs:
-                # true is the same flattened layout in normalized space; denormalize
-                # it too or the loss would compare abundances against z-scores.
+                # Denormalise true too, so the loss compares like with like.
                 outputs = {**outputs, "true": outputs["true"] * stdev + mean}
 
         pred = simplex_project_flattened(pred, time_indices, mask)
@@ -128,11 +110,7 @@ class Exp_Main(Exp_Basic):
         """Denormalize outputs['pred'] and restore outputs['true'] to original scale."""
         if "pred" in outputs:
             pred = outputs["pred"]
-            # Some models (e.g. GraFITi) return pred in a flattened format (B, N_obs)
-            # during train/val rather than the standard (B, T, C). RevIN stats have
-            # shape (B, 1, C) and can't broadcast against a 2-D or wrong-C tensor.
-            # In that case, pred and true are already in the same normalized space,
-            # so skip denorm and leave them consistent for the loss computation.
+            # Flattened (B, N_obs) preds can't take (B, 1, C) stats; they stay normalised, like true.
             if pred.ndim == 3 and pred.shape[-1] == self.revin_layer.num_features:
                 outputs["pred"] = self.revin_layer(pred, "denorm")
                 if "true" in outputs and "y" in original_batch:
@@ -297,8 +275,7 @@ class Exp_Main(Exp_Basic):
                     if use_revin:
                         outputs = self._revin_denorm_outputs(outputs, batch)
 
-                    # Simplex projection: clip negatives to 0 then L1-normalise
-                    # to sum 1, before the loss.
+                    # Simplex projection before the loss.
                     outputs = self._simplex_project_outputs(outputs)
 
                     loss: Tensor = criterion(
@@ -390,8 +367,7 @@ class Exp_Main(Exp_Basic):
                         if use_revin:
                             outputs = self._revin_denorm_outputs(outputs, batch)
 
-                        # Simplex projection: clip negatives to 0 then L1-normalise
-                        # to sum 1, before the loss.
+                        # Simplex projection before the loss.
                         outputs = self._simplex_project_outputs(outputs)
 
                         loss: Tensor = criterion(
@@ -561,8 +537,7 @@ class Exp_Main(Exp_Basic):
             # by default, if checkpoints_test is not given, it tries to load the latest corresponding checkpoint
             checkpoint_location = self.configs.storage_path(with_subfolder=False, with_iter=False)
             try:
-                # If subfolder_train is already set and the directory exists, use it directly.
-                # This handles sweep mode (subfolder = hyperparam string) and post-training test.
+                # Reuse an existing subfolder_train (sweep mode, post-training test).
                 if self.configs.subfolder_train and (checkpoint_location / self.configs.subfolder_train).exists():
                     checkpoint_location = checkpoint_location / self.configs.subfolder_train
                 else:
@@ -630,8 +605,7 @@ class Exp_Main(Exp_Basic):
                 permute_prefix = "eval_randomized_"
             else:
                 permute_prefix = "eval_"
-            # softmax head removed and simplex projection is unconditional; the
-            # tag keeps its shape so existing result parsers still match.
+            # Tag format kept for existing parsers (softmax head removed, projection always on).
             config_tag = f'loss{self.configs.loss}_softmax0_simplexproj1'
             subfolder_eval = f'{permute_prefix}{config_tag}_{datetime.datetime.now().strftime("%Y_%m%d_%H%M")}'
             folder_path = checkpoint_location_itr / subfolder_eval
@@ -699,8 +673,7 @@ class Exp_Main(Exp_Basic):
                     if use_revin:
                         outputs = self._revin_denorm_outputs(outputs, batch)
 
-                    # Simplex projection: clip negatives to 0 then L1-normalise
-                    # to sum 1, before the metrics.
+                    # Simplex projection before the metrics.
                     outputs = self._simplex_project_outputs(outputs)
 
                     # check model's outputs only in the first iteration
@@ -781,7 +754,7 @@ class Exp_Main(Exp_Basic):
             # Save train and val predictions for full-trajectory plotting
             if self.configs.save_arrays and getattr(self.configs, 'save_split_arrays', 0):
                 for split_flag in ['train', 'val']:
-                    # Force drop_last=False so small val sets (< batch_size) are not silently dropped
+                    # drop_last=False so small val sets are not dropped.
                     _orig_drop_last = self.configs.train_val_loader_drop_last
                     self.configs.train_val_loader_drop_last = 0
                     _, split_loader = self._get_data(flag=split_flag)
@@ -819,11 +792,4 @@ class Exp_Main(Exp_Basic):
                                 np.concatenate(split_mask_list, axis=0))
                     logger.info(f"Saved {split_flag} predictions ({split_pred.shape}) to {folder_path}")
 
-            # Figure generation disabled for the simplex-fix reruns: plotting is pure
-            # overhead here and can be regenerated from the saved arrays afterwards.
-            # if self.configs.save_arrays and accelerator.is_main_process:
-            #     try:
-            #         from visualize_feature_abundance import visualize as _visualize_feature_abundance
-            #         _visualize_feature_abundance(str(folder_path))
-            #     except Exception as e:
-            #         logger.warning(f"Feature abundance visualization failed: {e}")
+            # Figure generation disabled; regenerate from the saved arrays if needed.

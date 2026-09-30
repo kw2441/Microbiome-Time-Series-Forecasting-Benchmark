@@ -8,16 +8,9 @@ from tirex import load_model, ForecastModel
 
 
 class Model(nn.Module):
-    """TiRex zero-shot forecaster.
+    """TiRex zero-shot forecaster: one univariate series per channel.
 
-    Univariate by design: ``ForecastModel.forecast`` takes
-    ``[batch_dim, forecast_len, quantile_count]`` with no variate or group concept,
-    so channels are forecast independently -- one series per row.
-
-    TiRex accepts NaN natively: ``_forward_model_tokenized`` builds
-    ``torch.isnan(input_token).logical_not()`` and feeds that mask to the model
-    alongside the (zero-filled) values. Under ``--impute none`` we therefore pass
-    NaN straight through instead of destroying it with ``nan_to_num``.
+    Under --impute none, NaN is passed through; TiRex masks it natively.
     """
 
     def __init__(self, configs):
@@ -30,8 +23,7 @@ class Model(nn.Module):
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
-        # Steps to forecast: out to the furthest target offset under --zs_align_targets
-        # (exp/_zs_align.py), else pred_len.
+        # Forecast length: furthest target offset under --zs_align_targets, else pred_len.
         self.horizon = getattr(configs, 'zs_horizon', None) or configs.pred_len
         # Let the model see the real missingness pattern when nothing was filled.
         self.keep_nan = getattr(configs, 'impute', '') == 'none'
@@ -39,9 +31,7 @@ class Model(nn.Module):
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
         B, L, C = x_enc.shape
 
-        # (B, L, C) -> (B*C, L), one independent series per row. A bare
-        # reshape((B*C, L)) would braid the channels together -- row 0 would come
-        # out as [ch0_t0, ch1_t0, ch2_t0, ch0_t1, ...] -- so permute first.
+        # (B, L, C) -> (B*C, L); permute first so each row is one channel.
         series = x_enc.permute(0, 2, 1).reshape(B * C, L)
         if not self.keep_nan:
             series = torch.nan_to_num(series, nan=0.0)
@@ -50,8 +40,7 @@ class Model(nn.Module):
         quantiles, median = self.model.forecast(series, prediction_length=self.horizon)
         median = median.to(x_enc.device)
 
-        # (B*C, horizon) -> (B, pred_len, C). The returned horizon is a multiple of
-        # output_patch_size (32), so slice back down to pred_len.
+        # Trim to horizon (output comes in multiples of 32), then back to (B, horizon, C).
         dec_out = median.reshape(B, C, -1)[..., :self.horizon].permute(0, 2, 1)
         return dec_out
 

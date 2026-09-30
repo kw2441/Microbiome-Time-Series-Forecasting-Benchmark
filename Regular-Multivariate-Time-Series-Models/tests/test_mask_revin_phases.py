@@ -1,15 +1,4 @@
-"""--mask_revin must be applied in training, validation AND testing.
-
-Run directly:  python tests/test_mask_revin_phases.py
-
-Threading the mask into one loop and not another would be silent: the run would
-finish, the numbers would look plausible, and only the masked phases would actually
-be fill-independent. So this drives the real Exp_Long_Term_Forecast through a short
-run and records, per phase, whether every RevIN 'norm' call received a mask.
-
-The argparse parser is rebuilt from run.py itself (it lives under __main__, so it
-cannot be imported) to get the real defaults rather than a hand-copied set.
-"""
+"""--mask_revin must reach every RevIN norm call in training, validation and testing."""
 import argparse
 import os
 import re
@@ -21,9 +10,7 @@ import torch
 
 import os
 
-# Site paths come from the environment so the code is not tied to one cluster.
-#   BENCHMARK_ROOT -- directory containing Regular-Multivariate-Time-Series-Models/ and Irregular-Multivariate-Time-Series-Models/
-#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+# Site paths: BENCHMARK_ROOT (repo root) and DATA_ROOT (datasets).
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
 _DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))

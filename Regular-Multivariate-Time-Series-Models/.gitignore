@@ -166,16 +166,13 @@ result_anomaly_detection.txt
 scripts/augmentation/
 run_anylearn.py
 environment.txt
-# --- benchmark fork: run outputs are not published ---
-# storage/ holds every training run, including multi-GB checkpoint.pth files that
-# exceed GitHub's 100 MB per-file limit. Only the code and the scripts that
-# regenerate the results are published.
+# Run outputs (not published)
 storage/
 storage_cache/
 storage_smoke/
 analysis_results/
 
-# SLURM job logs are run output, not code -- ~100 MB of .out/.err per arm.
+# SLURM job logs
 scripts/**/logs/
 *.out
 *.err

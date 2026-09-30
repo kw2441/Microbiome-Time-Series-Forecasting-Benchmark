@@ -83,8 +83,7 @@ class Model(nn.Module):
         if self.use_divmean:
             x = self.divmean_layer(x, "norm", x_mask)
 
-        # NeuralFlows' internal check_mask asserts masked positions are exactly 0;
-        # RevIN normalization can make them non-zero, so re-zero them here.
+        # Re-zero masked positions; RevIN makes them non-zero but check_mask needs 0.
         x = x * x_mask
 
         # Encoder_z0_ODE_RNN minimum_step could be too small, or DiffeqSolver odeint raise "t must be strictly increasing or decreasing". Temporally reset timesteps

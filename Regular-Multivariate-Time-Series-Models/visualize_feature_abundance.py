@@ -1,28 +1,7 @@
-r"""
-Visualize the most abundant and highest-variance OTU features from a TSLib
-evaluation directory (iter{N}/).
+r"""Plot the most abundant and highest-variance features of a TSLib run (iter{N}/)
+against the full ground-truth trajectory.
 
-For each selected feature, predictions are overlaid on the complete ground-truth
-trajectory.  The first predicted step of every window (across train, val, and test)
-is connected into one continuous line, coloured by split (green/orange/red) using
-LineCollection segments.  The last test window additionally shows all pred_len steps.
-
-TSLib result directory layout:
-    {storage}/{base_setting}/iter{N}/
-        pred.npy          — (N_test, pred_len, V) test predictions
-        true.npy          — (N_test, pred_len, V) test ground-truth targets
-        input.npy         — (N_test, seq_len,  V) test input windows
-        pred_train.npy    — (N_train, pred_len, V) train predictions (if save_split_arrays=1)
-        pred_val.npy      — (N_val,   pred_len, V) val   predictions (if save_split_arrays=1)
-        metrics.json      — evaluation metrics
-
-Usage:
-    python visualize_feature_abundance.py <iter_dir> [--csv_path PATH]
-
-Example:
-    python visualize_feature_abundance.py \
-        storage/long_term_forecast_DLinear_EastSound_NaN_36_3.../iter0 \
-        --csv_path $DATA_ROOT/Metagenomics_Sci_Data/mts_preprocessed.csv
+Usage: python visualize_feature_abundance.py <iter_dir> [--csv_path PATH]
 """
 
 import argparse
@@ -40,18 +19,13 @@ import pandas as pd
 
 import os
 
-# Site paths come from the environment so the code is not tied to one cluster.
-#   BENCHMARK_ROOT -- directory containing Regular-Multivariate-Time-Series-Models/ and Irregular-Multivariate-Time-Series-Models/
-#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+# Site paths: BENCHMARK_ROOT (repo root) and DATA_ROOT (datasets).
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
 _DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
 
 
-# ---------------------------------------------------------------------------
-# Dataset CSV map: data-flag prefix → (root_path, csv_file)
-# Mirrors DATASET_DIRS in scripts/microbiome/generate_scripts.py.
-# ---------------------------------------------------------------------------
+# Dataset CSV map: data-flag prefix -> (root_path, csv_file)
 
 BASE_DATA = _DATA_ROOT
 
@@ -132,9 +106,7 @@ DATASET_CSV_MAP = {
 }
 
 
-# ---------------------------------------------------------------------------
 # Helpers
-# ---------------------------------------------------------------------------
 
 def resolve_iter_dir(iter_dir: str) -> str:
     """Return absolute path; try relative to script dir if not absolute."""
@@ -150,10 +122,7 @@ def resolve_iter_dir(iter_dir: str) -> str:
 
 
 def derive_output_stem(iter_dir: str) -> str:
-    """
-    Build a descriptive stem from the TSLib path structure:
-    {storage}/{base_setting}/iter{N}/
-    """
+    """Output file stem from {storage}/{base_setting}/iter{N}/."""
     parts = os.path.normpath(iter_dir).split(os.sep)
     # Use the last 2 meaningful segments: base_setting + iter_dir_name
     relevant = [p for p in parts[-3:] if p]
@@ -161,17 +130,9 @@ def derive_output_stem(iter_dir: str) -> str:
 
 
 def _parse_run_cfg(eval_dir: str) -> dict:
-    """
-    Parse seq_len, pred_len, and data flag from the base_setting directory.
-    base_setting format: {task}_{model_id}_{model}_{data}_ft{feat}_sl{S}_ll{L}_pl{P}_...
-
-    Works for both old layout ({base_setting}/iter{N}/) and new layout
-    ({base_setting}/iter{N}/eval_{flags}_{ts}/) by walking up the tree until a
-    directory matching the base_setting pattern is found.
-    """
+    """Parse seq_len, pred_len and the data flag from the run path (old or new layout)."""
     cfg = {}
-    # Keep the full path so auto-discovery can fall back to scanning path
-    # components for a known dataset key (new storage layout below).
+    # Full path, so auto-discovery can scan its components for a dataset key.
     cfg['iter_path'] = os.path.normpath(eval_dir)
     # Walk up from eval_dir until we find a dir whose name encodes _sl{N}_ and _pl{N}_
     current = os.path.dirname(os.path.normpath(eval_dir))
@@ -183,10 +144,8 @@ def _parse_run_cfg(eval_dir: str) -> dict:
             break
         current = os.path.dirname(current)
     if base_setting is None:
-        # New nested layout (run.py build_setting):
-        #   storage/{data}/{model_id}/{seq_len}_{pred_len}/{timestamp}/iter{N}[/eval_...]
-        # There is no _sl/_pl token; recover seq/pred from the {S}_{P} component
-        # and use {model_id} as the base_setting for titles.
+        # Nested layout storage/{data}/{model_id}/{seq_len}_{pred_len}/{timestamp}/iter{N}:
+        # seq/pred come from the {S}_{P} component and model_id is the title.
         parts = cfg['iter_path'].split(os.sep)
         for i, p in enumerate(parts):
             m = re.fullmatch(r'(\d+)_(\d+)', p)
@@ -211,10 +170,7 @@ def _parse_run_cfg(eval_dir: str) -> dict:
 
 
 def _auto_csv_path(run_cfg: dict) -> str | None:
-    """
-    Try to auto-discover the dataset CSV path from DATASET_CSV_MAP
-    using the data flag embedded in the base_setting.
-    """
+    """Find the dataset CSV in DATASET_CSV_MAP from the data flag."""
     data_flag = run_cfg.get('data_flag', '')
     # Strip trailing _NaN or _Masked suffix to get the short_id
     short_id = re.sub(r'_(NaN|Masked)$', '', data_flag)
@@ -226,9 +182,7 @@ def _auto_csv_path(run_cfg: dict) -> str | None:
                 entry = DATASET_CSV_MAP[key]
                 break
     if entry is None:
-        # New storage layout has no data_flag; scan the output path components
-        # for a known dataset key (longest match wins to avoid e.g. matching a
-        # substring key inside a longer one).
+        # No data flag: match a dataset key in the path (longest match wins).
         path = run_cfg.get('iter_path', '')
         if path:
             matches = [k for k in DATASET_CSV_MAP if k in path]
@@ -305,20 +259,9 @@ def _load_raw_gt(
     n_features: int,
     smoothing_factor: int = 0,
 ) -> tuple[np.ndarray, list] | None:
-    """
-    Load the complete feature matrix from the raw dataset CSV, optionally smooth it,
-    then simplex-project it.
-
-    Unlike the PyOmniTS version, all-NaN rows are NOT dropped.  TSLib border1 offsets
-    index into the original unfiltered dataset, so raw_gt must be full-length
-    (T_orig rows) for row indices in to_x() to align with prediction positions.
-    Originally-missing cells are restored to NaN after normalization so the plotter
-    can skip them via np.isfinite().
-
-    Returns (raw_gt, timestamps) where:
-        raw_gt     — (T_orig, n_features) float32; NaN where data was originally missing
-        timestamps — list of T_orig datetimes (one per original row), or []
-    Returns None on failure.
+    """Full (T_orig, n_features) ground truth from the raw CSV, smoothed and
+    simplex-projected, with NaN where data was missing (rows are kept so
+    indices align). Returns (raw_gt, timestamps), or None on failure.
     """
     _NON_FEATURE_COLS = {
         "collection_timestamp", "date", "TimepointDate",
@@ -399,8 +342,7 @@ def _load_raw_gt(
         row_sums = np.where(row_sums == 0, 1.0, row_sums)
         raw_norm = (raw_filled / row_sums).astype("float32")
 
-        # Restore NaN at originally-missing cells so np.isfinite() in the plotter
-        # correctly skips them — only valid observations are shown
+        # Restore NaN at originally missing cells so the plot skips them.
         raw_norm[originally_nan] = np.nan
 
         return raw_norm, ts
@@ -409,26 +351,16 @@ def _load_raw_gt(
         return None
 
 
-# ---------------------------------------------------------------------------
 # Main
-# ---------------------------------------------------------------------------
 
 def visualize(iter_dir: str, csv_path: str | None = None,
               smoothing_factor: int | None = None) -> None:
-    """
-    Generate the feature-abundance visualization PDF for a given TSLib iter_dir.
-
-    iter_dir:        path to {storage}/{base_setting}/iter{N}/
-    csv_path:        optional override for the dataset CSV (auto-discovered otherwise)
-    smoothing_factor: causal moving-average window (0 = no smoothing)
-    """
+    """Write the feature-abundance PDF for a TSLib iter_dir."""
     iter_dir = resolve_iter_dir(iter_dir)
     if not os.path.isdir(iter_dir):
         raise FileNotFoundError(f"iter_dir not found: {iter_dir}")
 
-    # ------------------------------------------------------------------
-    # Load arrays (TSLib naming: input.npy, pred.npy, true.npy)
-    # ------------------------------------------------------------------
+    # Load arrays (input.npy, pred.npy, true.npy)
     def load(name, *fallbacks):
         for candidate in (name,) + fallbacks:
             path = os.path.join(iter_dir, candidate)
@@ -459,8 +391,7 @@ def visualize(iter_dir: str, csv_path: str | None = None,
     if pred_val is None:
         pred_val = try_load("output_pred_val.npy")
 
-    # Load split border1 offsets (saved alongside split arrays so predictions can be
-    # placed at the correct absolute time position rather than all starting from 0).
+    # Split border1 offsets, to place predictions in absolute time.
     def load_border1(name, default=0):
         path = os.path.join(iter_dir, name)
         if os.path.exists(path):
@@ -473,16 +404,12 @@ def visualize(iter_dir: str, csv_path: str | None = None,
 
     n_samples, n_features = input_x.shape[0], input_x.shape[2]
 
-    # Sample IDs are the absolute starting positions of each input window in the full dataset.
-    # For train: starts at border1_train=0, so ids are just [0, 1, ..., N_train-1].
-    # For val/test: start at border1_val/border1_test, so ids are offset accordingly.
+    # Sample IDs are each window's absolute start row.
     sample_ids = [border1_test + i for i in range(n_samples)]
     ids_train  = border1_train + np.arange(len(pred_train)) if pred_train is not None else None
     ids_val    = border1_val   + np.arange(len(pred_val))   if pred_val   is not None else None
 
-    # ------------------------------------------------------------------
     # Parse run config from path
-    # ------------------------------------------------------------------
     run_cfg = _parse_run_cfg(iter_dir)
     seq_len  = int(run_cfg.get('seq_len',  input_x.shape[1]))
     pred_len = int(run_cfg.get('pred_len', input_y.shape[1]))
@@ -493,9 +420,7 @@ def visualize(iter_dir: str, csv_path: str | None = None,
         smoothing_factor = int(smoothing_factor)
         print(f"  [info] smoothing_factor = {smoothing_factor}")
 
-    # ------------------------------------------------------------------
     # CSV path: explicit arg > auto-discovery > None
-    # ------------------------------------------------------------------
     if csv_path is None:
         csv_path = _auto_csv_path(run_cfg)
         if csv_path:
@@ -542,10 +467,7 @@ def visualize(iter_dir: str, csv_path: str | None = None,
         print("  [warn] Dataset CSV not found; using numeric feature indices.")
         feature_names = [str(i) for i in range(n_features)]
 
-    # ------------------------------------------------------------------
-    # Full ground truth from raw CSV (simplex-projected)
-    # Falls back to test-window reconstruction when CSV not available.
-    # ------------------------------------------------------------------
+    # Full ground truth from the raw CSV, else rebuilt from the test windows
     raw_gt = None
     if csv_path:
         _gt_result = _load_raw_gt(csv_path, n_features, smoothing_factor)
@@ -560,26 +482,17 @@ def visualize(iter_dir: str, csv_path: str | None = None,
                       f"{timestamps[0].date() if hasattr(timestamps[0], 'date') else timestamps[0]} "
                       f"… {timestamps[-1].date() if hasattr(timestamps[-1], 'date') else timestamps[-1]}")
 
-    # ------------------------------------------------------------------
-    # Route B alignment: place predictions at their TRUE absolute grid rows.
-    #
-    # Under Route B (microbiome loaders) every split sets border1=0 and the real
-    # window positions live in window_starts (observation-anchored, NaN rows
-    # skipped), which are NOT contiguous and span the whole series.  Using
-    # border1 + arange(N) would stack train/val/test all at the left edge and
-    # misalign them with the raw ground-truth trajectory.  We recompute the
-    # authoritative window positions (and per-step target rows) from the raw GT
-    # via the same routine the loader uses, then match by window count.
-    # ------------------------------------------------------------------
-    rb_pidx = {'train': None, 'val': None, 'test': None}
-    route_b = (border1_train == 0 and border1_val == 0 and border1_test == 0)
-    if route_b and raw_gt is not None:
+    # Place predictions at their true grid rows: observation-anchored windows are
+    # not contiguous, so recompute their positions as the loader does.
+    anchored_pidx = {'train': None, 'val': None, 'test': None}
+    anchored = (border1_train == 0 and border1_val == 0 and border1_test == 0)
+    if anchored and raw_gt is not None:
         try:
-            from data_provider.micro_loader import compute_route_b_windows
+            from data_provider.micro_loader import compute_anchored_windows
             sl_rows = int(input_x.shape[1])
             pl_rows = int(input_y.shape[1])
             valid_idx = np.where(~np.isnan(raw_gt).any(axis=1))[0]
-            _, _splits = compute_route_b_windows(valid_idx, len(raw_gt), sl_rows, pl_rows)
+            _, _splits = compute_anchored_windows(valid_idx, len(raw_gt), sl_rows, pl_rows)
             counts_ok = (
                 (pred_train is None or len(_splits['train']['window_starts']) == len(pred_train)) and
                 (pred_val   is None or len(_splits['val']['window_starts'])   == len(pred_val))   and
@@ -589,27 +502,25 @@ def visualize(iter_dir: str, csv_path: str | None = None,
                 ids_train = _splits['train']['window_starts'] if pred_train is not None else None
                 ids_val   = _splits['val']['window_starts']   if pred_val   is not None else None
                 sample_ids = list(_splits['test']['window_starts'])
-                rb_pidx = {
+                anchored_pidx = {
                     'train': _splits['train']['pred_indices'] if pred_train is not None else None,
                     'val':   _splits['val']['pred_indices']   if pred_val   is not None else None,
                     'test':  _splits['test']['pred_indices'],
                 }
-                print(f"  [info] Route B alignment: recomputed window positions "
+                print(f"  [info] Recomputed observation-anchored window positions "
                       f"(test windows span grid rows "
                       f"{int(sample_ids[0])}..{int(sample_ids[-1])} of {len(raw_gt)})")
             else:
-                print("  [warn] Route B window counts mismatch "
+                print("  [warn] Observation-anchored window counts mismatch "
                       f"(recomputed train/val/test="
                       f"{len(_splits['train']['window_starts'])}/"
                       f"{len(_splits['val']['window_starts'])}/"
                       f"{len(_splits['test']['window_starts'])}); "
                       "keeping default positions.")
         except Exception as e:
-            print(f"  [warn] Route B window recompute failed: {e}")
+            print(f"  [warn] Observation-anchored window recompute failed: {e}")
 
-    # ------------------------------------------------------------------
     # Identify most abundant and highest-variance features
-    # ------------------------------------------------------------------
     print("\n=== Identifying features ===")
     if raw_gt is not None:
         feature_means = np.nanmean(raw_gt, axis=0)
@@ -628,15 +539,11 @@ def visualize(iter_dir: str, csv_path: str | None = None,
     print(f"  Most     abundant — OTU: {most_name:>12s}  index: {most_idx:3d}  mean: {feature_means[most_idx]:.6f}")
     print(f"  Highest variance  — OTU: {variance_name:>12s}  index: {variance_idx:3d}  var:  {feature_vars[variance_idx]:.6f}")
 
-    # ------------------------------------------------------------------
     # Build output path
-    # ------------------------------------------------------------------
     output_stem = derive_output_stem(iter_dir)
     out_pdf = os.path.join(iter_dir, output_stem + ".pdf")
 
-    # ------------------------------------------------------------------
     # Plot
-    # ------------------------------------------------------------------
     print("\n=== Creating figure ===")
 
     OBS_COLOR   = "#1f77b4"   # blue   — ground truth
@@ -685,19 +592,13 @@ def visualize(iter_dir: str, csv_path: str | None = None,
             gt_row_idx = [gt_row_idx[i] for i in range(len(gt_row_idx)) if valid[i]]
             gt_vals    = gt_vals[valid]
         else:
-            # Fallback when no CSV is available.
-            # TSLib forward-fills NaN positions, so input_x contains repeated values
-            # at originally-missing timepoints.  Detect forward-filled positions by
-            # scanning from the end of each window: a trailing run of identical values
-            # is treated as forward-fill and excluded from the GT trajectory.
-            # input_y (ground-truth targets) contains real observations and is always shown.
+            # No CSV: rebuild ground truth from the windows, skipping the trailing
+            # forward-filled run of each input window.
             all_by_time = {}
             for s in range(n_samples):
                 sid  = sample_ids[s]
                 col  = input_x[s, :, feat_idx]
-                # Find how many positions from the end are forward-filled:
-                # walk backward while consecutive values are equal (and nonzero to
-                # avoid masking legitimate zero observations).
+                # Count trailing forward-filled positions (equal, non-zero values).
                 n_valid = seq_len
                 for j in range(seq_len - 1, 0, -1):
                     if col[j] == col[j - 1] and col[j] != 0.0:
@@ -725,9 +626,9 @@ def visualize(iter_dir: str, csv_path: str | None = None,
         from matplotlib.collections import LineCollection
 
         splits = [
-            (pred_train, ids_train, rb_pidx['train'], TRAIN_COLOR, "Train"),
-            (pred_val,   ids_val,   rb_pidx['val'],   VAL_COLOR,   "Val"),
-            (pred_test,  np.array(sample_ids), rb_pidx['test'], TEST_COLOR, "Test"),
+            (pred_train, ids_train, anchored_pidx['train'], TRAIN_COLOR, "Train"),
+            (pred_val,   ids_val,   anchored_pidx['val'],   VAL_COLOR,   "Val"),
+            (pred_test,  np.array(sample_ids), anchored_pidx['test'], TEST_COLOR, "Test"),
         ]
 
         all_first_pts = []
@@ -740,9 +641,7 @@ def visualize(iter_dir: str, csv_path: str | None = None,
             is_test   = split_name == "Test"
             for s in range(n_windows):
                 sid = int(split_ids[s])
-                # First predicted step sits at its true target row when available
-                # (Route B: first observed row after the input window), else at
-                # the contiguous sid+seq_len position.
+                # First predicted step at its true target row when known, else at sid + seq_len.
                 x0 = int(split_pidx[s][0]) if split_pidx is not None else sid + seq_len
                 all_first_pts.append((x0, float(split_pred[s, 0, feat_idx]), color))
             if is_test and n_windows > 0:
@@ -803,9 +702,9 @@ def visualize(iter_dir: str, csv_path: str | None = None,
             )
 
         # Forecast zone shading: span from the first test target row to the last.
-        if rb_pidx['test'] is not None and len(rb_pidx['test']) > 0:
-            fc_start = to_x([int(rb_pidx['test'][0][0])])[0]
-            fc_end   = to_x([int(rb_pidx['test'][-1][-1])])[0]
+        if anchored_pidx['test'] is not None and len(anchored_pidx['test']) > 0:
+            fc_start = to_x([int(anchored_pidx['test'][0][0])])[0]
+            fc_end   = to_x([int(anchored_pidx['test'][-1][-1])])[0]
         else:
             sid0     = int(sample_ids[0])
             sid_last = int(sample_ids[-1])

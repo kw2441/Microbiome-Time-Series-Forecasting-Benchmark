@@ -1,76 +1,17 @@
-"""
-Compute per-variable (per-taxon) ARMA(p,q) baselines with statsmodels.
+"""Per-taxon ARMA(p,q) baseline with statsmodels.
 
-Protocol (rewritten 2026-08-13 — replaces the hand-rolled numpy estimator):
+One univariate ARMA per taxon is fit on the train block (NaN-aware Kalman filter,
+nothing imputed), its order chosen by validation MAE, and the same fit applied to
+the test windows. Forecasts are read at the targets' grid offsets.
 
-  * GLOBAL fit.  One univariate ARMA(p,q) is fit per taxon on a contiguous block
-    of the series, and the frozen coefficients are then applied to each held-out
-    window.  This mirrors the neural arm (global parameters, local conditioning)
-    instead of re-estimating inside every test window from seq_len points.
-
-  * NaN-AWARE.  Nothing is imputed.  The state-space form used by
-    statsmodels.tsa.arima.model.ARIMA handles missing observations natively via
-    the Kalman filter (the update step is skipped at unobserved rows).  This
-    matters: on a 25%-observed grid, mean-filling drives the AR coefficient to
-    exactly 0 (ARMA collapses into a window-mean baseline) and forward-filling
-    inflates it, while the NaN-aware fit recovers the true value.
-
-  * PER-TAXON ORDER SELECTION BY VALIDATION FORECAST SKILL.  For each taxon
-    independently: fit all (p,q) on the TRAIN block, forecast the VALIDATION
-    windows, and keep the order with the lowest validation MAE.  That same fit
-    is then applied directly to the test windows — there is NO refit on
-    TRAIN+VAL.  The model evaluated is therefore exactly the model selected: no
-    assumption that the winning order transfers to a larger fit block, and no
-    taxon can be lost to a refit the stationarity guard rejects (that path cost
-    1 of 17 taxa on SPOT_Eukaryotic 24_3 when the refit was still in place).
-    MAE is the right per-taxon criterion because the reported BrayCurtis
-    numerator is exactly sum_taxa |pred - y|, so minimising each taxon's MAE
-    minimises the metric the benchmark reports.  Coefficients come from the
-    train block alone; test data is touched only at scoring time.
-
-    This replaces summed-AICc selection, which (a) measures in-sample fit rather
-    than forecast skill and (b) saturated at the grid maximum on every many-taxa
-    dataset (Limony 69/84 cells chose the largest order offered).
-
-  * TARGETS AT THEIR TRUE GRID OFFSET.  Route B targets are the next pred_len
-    *observed* rows, which on a padded grid sit an irregular number of grid
-    steps ahead (Limony: median 70, max 230 for pred_len=10).  The forecast is
-    run out to the last required grid offset and sampled at the target rows,
-    rather than taking pred_len consecutive steps.
-
-statsmodels also supplies what the hand-rolled version lacked: an intercept
-(forecasts revert to the series mean, not to 0), enforced stationarity, exact
-MLE, and no fixed ridge term (the old `ridge=1e-6` annihilated any taxon with
-abundance below ~1e-4).
-
-Output layout (compatible with analyze_results.py):
-
-  storage/results/{top_dataset}/ARMA_{dataset_name}/{seq_pred}/
-          best_per_taxon/
-              arma_order_selection.json    # per-taxon orders + distribution
-              iter0/
-                  configs.yaml
-                  eval_loss_bray_curtis_softmax0_simplexproj1_{ts}/
-                      metric.json
-                      input_x.npy        # unobserved rows written as 0 ...
-                      input_x_mask.npy   # ... and flagged here
-                      input_y.npy
-                      output_pred.npy
-                      input_y_mask.npy
-
-The old best_p{p}_q{q} naming is gone: there is no single order per cell any
-more, so the (p,q) grid heatmap in analyze_results.py was removed with it.
-
-Usage:
-    python compute_arma.py [--results-dir PATH] [--data-root-dir PATH]
-                           [--datasets d1 d2 ...] [--p-max 2] [--q-max 2]
-                           [--n-jobs 32] [--force]
+Output: storage/results/{top_dataset}/ARMA_{dataset_name}/{seq_pred}/best_per_taxon/
+Usage: python compute_arma.py [--results-dir PATH] [--data-root-dir PATH]
+    [--datasets d1 d2 ...] [--p-max 2] [--q-max 2] [--n-jobs 32] [--force]
 """
 
 import os
 
-# Keep BLAS single-threaded: joblib already parallelises over taxa, and nested
-# threading oversubscribes the node badly.  Must precede the numpy import.
+# Single-threaded BLAS (joblib parallelises over taxa); must precede the numpy import.
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
            "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_v, "1")
@@ -93,44 +34,32 @@ from statsmodels.tsa.arima.model import ARIMA
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-# NOTE: utils.tools imports torch (and requests/socket).  joblib's loky backend
-# starts fresh processes that re-import this module, so a module-level import of
-# utils.tools would make all N workers initialise torch.  The two helpers are
-# only ever called from the parent process, so they are imported lazily inside
-# the functions that use them and workers never load torch.
+# utils.tools (torch) is imported lazily so joblib workers never load torch.
 
 warnings.filterwarnings("ignore")
 
-# Eval folder tag — must match _EVAL_TAG_RE in analyze_results.py so ARMA
-# appears alongside neural models trained with BrayCurtis loss.
+# Must match _EVAL_TAG_RE in analyze_results.py.
 _EVAL_TAG = 'eval_loss_bray_curtis_softmax0_simplexproj1'
 
-# Name of the run directory under {seq_pred}/.  analyze_results.py treats this
-# level generically, so the name only needs to be stable.
+# Run directory name under {seq_pred}/.
 _RUN_DIR = 'best_per_taxon'
 
-# A taxon needs at least this many observed points in a fit block before an
-# ARMA is fit; below it, the constant-mean fallback is used.
+# Minimum observed points to fit an ARMA; otherwise the constant-mean fallback is used.
 _MIN_FIT_OBS = 12
 
 
-# ---------------------------------------------------------------------------
-# Dataset configuration  (mirrors Regular-Multivariate-Time-Series-Models/_DATASET_CSV_MAP)
-# ---------------------------------------------------------------------------
+# Dataset configuration
 
 DatasetConfig = namedtuple(
     'DatasetConfig',
     ['csv_rel', 'n_skip', 'seq_len', 'pred_len', 'min_obs_frac'],
 )
 
-# Keys are V2 dataset names; csv_rel is relative to --data-root-dir.
-# NOTE: the old `impute` field is gone — the fit is NaN-aware, nothing is filled.
+# Keys are dataset names; csv_rel is relative to --data-root-dir.
 _DATASET_CSV_MAP: dict[str, DatasetConfig] = {
     # EastSound
     'EastSound_RelAbund': DatasetConfig(
-        # The 4-hourly padded grid the MTS arm reads (132 rows, 128 observed).
-        # Windows are quoted in hours and divided by _UNITS_PER_ROW into rows,
-        # exactly as Time-Series-Library's micro_loader does.
+        # The 4-hourly grid the MTS arm reads; windows in hours / _UNITS_PER_ROW.
         'Metagenomics_Sci_Data/mts_preprocessed_4h_backup.csv', 1, 9, 10, 0.3),
 
     # SPOT (4 communities)
@@ -187,8 +116,7 @@ _TOP_DATASET: dict[str, str] = {
     'moving_tongue_M3_Tongue_RelAbund':            'moving_tongue',
 }
 
-# (seq_len, pred_len) windows to evaluate per family — identical to the neural
-# scripts (scripts/<Model>/<dataset>.sh), so ARMA lines up cell-for-cell.
+# (seq_len, pred_len) cells per family, matching the neural scripts.
 _SEQ_PRED_BY_TOP: dict[str, list[tuple[int, int]]] = {
     'Limony':        [(s, p) for s in (15, 30, 180, 360) for p in (3, 5, 10)],
     'moving_tongue': [(s, p) for s in (15, 30, 180, 360) for p in (3, 5, 10)],
@@ -199,14 +127,11 @@ _SEQ_PRED_BY_TOP: dict[str, list[tuple[int, int]]] = {
 # Datasets skipped unless named explicitly via --dataset-names.
 _DEFAULT_SKIP: set[str] = set()
 
-# Window units per grid row.  _SEQ_PRED_BY_TOP quotes windows in each dataset's
-# own time unit, as the neural scripts do; East Sound's grid step is 4 hours.
+# Window units per grid row (East Sound's grid step is 4 hours).
 _UNITS_PER_ROW: dict[str, int] = {'EastSound_RelAbund': 4}
 
 
-# ---------------------------------------------------------------------------
-# Dataset loader — NaN-aware, no imputation
-# ---------------------------------------------------------------------------
+# Dataset loader (NaN-aware, no imputation)
 
 def _first_k_valid_mask(mask_2d, k=10):
     """(N, T) bool → (N, T) bool — True only at the first k observed steps per row."""
@@ -234,22 +159,11 @@ def _build_windows(series, valid_indices, starts, seq_len, pred_len):
 
 
 def _load_dataset(series, n_rows, obs_rows, seq_len, pred_len):
-    """
-    Build the Route B window list for one (seq_len, pred_len) cell.
+    """Observation-anchored windows and their 80/10/10 split for one cell.
 
-    Route B (WINDOW_PROTOCOL.md §5.2): a window starts at each observed grid row
-    (stride = 1 observation), spans seq_len grid rows, and targets the next
-    pred_len *observed* rows.  The 80/10/10 chronological split is taken over the
-    window list (NOT over raw grid rows), using the identical ceil-based formula
-    the TSL Route B loader uses, so ARMA scores exactly the same test windows as
-    the regular-grid models.
-
-    Two boundaries are derived, both cut so a block never contains a row that a
-    window scored against it would read:
-      fit_end_train    = first validation window's start — the ONLY fit block.
-                         Every coefficient comes from [0, fit_end_train).
-      fit_end_trainval = first test window's start — recorded for provenance
-                         only; no model is fit on it.
+    Windows start at each observed row and target the next pred_len observed rows,
+    split as in the Time-Series-Library loader. Fits use only rows before
+    fit_end_train (the first validation window's start).
     """
     valid_indices = obs_rows
     if len(valid_indices) < pred_len:
@@ -296,21 +210,10 @@ def _load_dataset(series, n_rows, obs_rows, seq_len, pred_len):
     }
 
 
-# ---------------------------------------------------------------------------
 # Per-taxon worker (runs under joblib)
-# ---------------------------------------------------------------------------
 
 def _fit_checked(z, order, d):
-    """Fit ARIMA on standardized z, rejecting degenerate/boundary solutions.
-
-    Returns fitted params, or None.  enforce_stationarity keeps the optimizer
-    inside the admissible region but it can still land exactly on the edge (e.g.
-    ar2 = 1.0), where the likelihood is spuriously high and the forecast
-    diverges.  The root margin is deliberately tiny: hourly/daily microbiome
-    series are genuinely persistent (phi near 0.99 gives a root of 1.0101), so a
-    wider margin would reject legitimate fits; degenerate solutions are caught by
-    the scale checks instead.
-    """
+    """Fit ARIMA on standardised z; return params, or None for degenerate or boundary fits."""
     p, q = order
     res = ARIMA(z, order=(p, d, q), trend='c').fit()
     params = np.asarray(res.params, dtype=float)
@@ -320,17 +223,17 @@ def _fit_checked(z, order, d):
         roots = np.asarray(roots)
         if roots.size and np.min(np.abs(roots)) <= 1.0 + 1e-4:
             return None
-    # z is standardized: the fitted mean must sit near 0 and the innovation
-    # variance near or below 1.
+    # Standardised z: reject a large mean or innovation variance.
     if abs(float(params[0])) > 10.0 or float(params[-1]) > 10.0:
         return None
     return params
 
 
 def _forecast_windows(z_fit, order, params, windows_z, offsets, d):
-    """Apply frozen coefficients to each window, sampling the forecast at the
-    grid offsets where that window's targets actually sit.  Returns (N, pred_len)
-    in z units, or None on failure."""
+    """Apply frozen coefficients to each window, sampled at its targets' grid offsets.
+
+    Returns (N, pred_len) in z units, or None on failure.
+    """
     p, q = order
     res = ARIMA(z_fit, order=(p, d, q), trend='c').filter(params)
     out = np.zeros((len(windows_z), offsets.shape[1]), dtype=float)
@@ -349,17 +252,9 @@ def _forecast_windows(z_fit, order, params, windows_z, offsets, d):
 
 def _select_and_forecast_taxon(y_train, val_x, val_y, val_off,
                                test_x, test_off, orders, d):
-    """
-    Full per-taxon pipeline: fit every candidate order on the train block, pick
-    the one with the best validation forecast skill, and apply that same fit to
-    the test windows.  No refit — the model evaluated is the model selected.
+    """Fit every order on the train block, select by validation MAE, apply to test.
 
-    Selection is by validation MAE in ABUNDANCE units.  The reported BrayCurtis
-    numerator is exactly sum_taxa |pred - y|, so minimising each taxon's MAE
-    minimises that taxon's contribution to the metric the benchmark reports.
-
-    Returns (test_pred (Nt, pred_len) in abundance units, chosen_order or None,
-    n_orders_failed).  A None order means the constant-mean fallback was used.
+    Returns (test_pred, chosen_order or None for the mean fallback, n_orders_failed).
     """
     n_test, pred_len = test_x.shape[0], test_off.shape[1]
 
@@ -391,8 +286,7 @@ def _select_and_forecast_taxon(y_train, val_x, val_y, val_off,
         if best_order is None:
             return fallback, None, n_failed
 
-        # ---- apply the winning fit to the test windows ----------------------
-        # best_params already describes the selected model; nothing is re-estimated.
+        # Apply the selected fit to the test windows (no refit).
         try:
             pred_z = _forecast_windows(
                 z, best_order, best_params, (test_x - mu) / sd, test_off, d)
@@ -401,9 +295,7 @@ def _select_and_forecast_taxon(y_train, val_x, val_y, val_off,
             return fallback, None, n_failed
 
 
-# ---------------------------------------------------------------------------
 # One (dataset, seq_len, pred_len) cell
-# ---------------------------------------------------------------------------
 
 def _run_cell(
     *,
@@ -444,16 +336,14 @@ def _run_cell(
         print(f"  [skip] obs_frac {obs_frac:.3f} < threshold {cfg.min_obs_frac}")
         return
 
-    # Coefficients come from the train block alone — the validation rows are
-    # used to rank orders, never to fit the model that gets evaluated.
+    # Fit on the train block only; validation ranks the orders.
     train_block = series[:ds['fit_end_train']]
     n_obs_tr = int(np.count_nonzero(~np.isnan(train_block).any(axis=1)))
     if n_obs_tr < _MIN_FIT_OBS:
         print(f"  [skip] only {n_obs_tr} observed rows in train block")
         return
 
-    # Per-taxon selection is independent, so selection and forecasting collapse
-    # into a single parallel pass — no global aggregation step is needed.
+    # Selection and forecasting in one parallel pass over taxa.
     results = Parallel(n_jobs=n_jobs, backend="loky", verbose=0)(
         delayed(_select_and_forecast_taxon)(
             train_block[:, f],
@@ -504,9 +394,7 @@ def _run_cell(
     out_eval_dir = out_iter_dir / f"{_EVAL_TAG}_{eval_ts}"
     out_eval_dir.mkdir(parents=True, exist_ok=True)
 
-    # analyze_results.py derives its MeanForecast / LastValueForecast baselines
-    # from these arrays and multiplies by the mask, so unobserved rows are
-    # written as 0 and flagged in input_x_mask rather than left as NaN.
+    # Unobserved rows are saved as 0 and flagged in input_x_mask.
     x_saved = np.where(x_mask[:, :, None], np.nan_to_num(input_x, nan=0.0), 0.0)
     np.save(out_eval_dir / "input_x.npy", x_saved)
     np.save(out_eval_dir / "input_x_mask.npy",
@@ -570,9 +458,7 @@ def _run_cell(
         pass
 
 
-# ---------------------------------------------------------------------------
 # Main loop
-# ---------------------------------------------------------------------------
 
 def compute_and_save_arma(
     results_dir: Path,
@@ -611,8 +497,7 @@ def compute_and_save_arma(
         from utils.tools import simplex_project_observations_np  # parent-only
         raw = pd.read_csv(csv_path).iloc[:, cfg.n_skip:].values.astype(float)
         n_rows, F = raw.shape
-        # Simplex-project observation rows; unobserved rows stay NaN and are
-        # never filled — the Kalman filter consumes them directly.
+        # Simplex-project observed rows; unobserved rows stay NaN for the Kalman filter.
         series = simplex_project_observations_np(raw)
         obs_rows = np.where(~np.isnan(series).any(axis=1))[0]
         print(f"  CSV: {cfg.csv_rel}")
@@ -640,9 +525,7 @@ def compute_and_save_arma(
             sys.stdout.flush()
 
 
-# ---------------------------------------------------------------------------
 # CLI
-# ---------------------------------------------------------------------------
 
 def main():
     script_dir = Path(__file__).parent

@@ -1,28 +1,8 @@
 #!/usr/bin/env python3
-"""Clone the Chronos2 ``_mfill`` zero-shot scripts for other models and fill modes.
+"""Clone the Chronos2 _mfill zero-shot scripts for other models and fill modes.
 
-Every ``Chronos2_*_mfill.sh`` differs from the matching ``Moirai_*_mfill.sh`` in
-the handful of places that carry the model name -- ``--job-name`` and
-``model_name=``, plus ``--output``/``--error`` in trees that write per-script log
-paths -- because ``model_id`` is already written as
-``${model_name}_<dataset>_mfill``. Everything else (SLURM profile, module/conda
-preamble, seq_len x pred_len loops, ``--enc_in``, dataset paths) is per-dataset,
-not per-model. So a model variant is a pure string substitution, and this script
-asserts that rather than assuming it.
-
-Two variants are produced:
-
-* ``_mfill``  -- ``--impute mean_fill``, for models that need a filled window.
-* ``_nofill`` -- ``--impute none``, leaving NaN in the input window so models that
-  build an isnan-derived observation mask (Chronos2, Moirai, TiRex) see the real
-  missingness pattern. Sundial and TimeMoE are excluded: Sundial's patch embedding
-  builds its mask as ``torch.ones_like(x)`` without checking isnan, and TimeMoE
-  embeds each step through a plain Linear, so both would return NaN forecasts.
-  ``run.py`` rejects the combination too, so a stray script would fail loudly.
-
-Usage::
-
-    python scripts/microbiome/make_zeroshot_variant_scripts.py [--dry-run]
+_mfill uses --impute mean_fill; _nofill uses --impute none (NOFILL_MODELS only).
+Usage: python scripts/microbiome/make_zeroshot_variant_scripts.py [--dry-run]
 """
 
 import argparse
@@ -35,23 +15,17 @@ SOURCE_MODEL = 'Chronos2'
 
 # Models needing a filled window; Chronos2/Moirai already have _mfill scripts.
 MFILL_MODELS = ['TiRex', 'TimesFM']
-# Models that handle raw NaN themselves (mask-based for Chronos2/TiRex,
-# imputation-based for Moirai's CausalMeanImputation and TimesFM 2.5's
-# linear_interpolation). Must stay in sync with _NATIVE_NAN_MODELS in run.py.
+# Models that handle NaN input themselves; keep in sync with run.py's _NATIVE_NAN_MODELS.
 NOFILL_MODELS = ['Chronos2', 'Moirai', 'TiRex', 'TimesFM']
 
-# The only lines allowed to carry the model name. --output/--error carry it in
-# trees whose scripts write per-script log paths; here they are `slurm-%x-%j.out`,
-# which takes the name from --job-name, so those two sites are simply absent.
+# The only lines allowed to carry the model name.
 NAME_SITES = ('#SBATCH --job-name=', '#SBATCH --output=', '#SBATCH --error=',
               'model_name=')
 
 
 def check_source(text, path):
     """Refuse to generate from a script that is not shaped the way we assume."""
-    # What must hold in either tree is that *every* occurrence of the model name
-    # sits on one of the sites above -- that is what makes a blind string
-    # substitution safe. The count itself is per-tree and so is not asserted.
+    # Every occurrence of the model name must sit on one of those lines.
     hits = text.count(SOURCE_MODEL)
     on_sites = sum(line.count(SOURCE_MODEL) for line in text.splitlines()
                    if line.startswith(NAME_SITES))
@@ -78,8 +52,7 @@ def check_output(src, out, model, impute, path):
     if f'--impute {impute}' not in out:
         sys.exit(f'{path}: --impute was not rewritten to {impute}')
     tag = 'mfill' if impute == 'mean_fill' else 'nofill'
-    # Re-normalise the generated text back onto the template and require equality,
-    # so any accidental edit to a flag, loop bound or path is caught here.
+    # Map the output back onto the template and require equality.
     back = out.replace(f'--impute {impute}', '--impute mean_fill') \
               .replace(tag, 'mfill') \
               .replace(model, SOURCE_MODEL)

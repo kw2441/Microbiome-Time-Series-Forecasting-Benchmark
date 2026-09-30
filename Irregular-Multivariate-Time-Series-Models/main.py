@@ -308,10 +308,7 @@ class SweepManager:
         return sweep_id, max_count
     
     def _run_best_config(self, sweep_id: str, original_itr: int):
-        """
-        After sweep completes, find the best run via wandb API, apply its
-        hyperparameters to configs, then run full multi-iteration training.
-        """
+        """Rerun full training with the best wandb sweep hyperparameters."""
         import wandb
 
         logger.info("Sweep complete. Querying wandb for best hyperparameter config...")

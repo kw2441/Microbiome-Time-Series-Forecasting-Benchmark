@@ -1,14 +1,6 @@
-"""End-to-end: under --mask_revin, results must not depend on --impute.
+"""Under --mask_revin, results must not depend on --impute (bitwise).
 
-Run directly:  python tests/test_fill_invariance.py
-
-Masked statistics read observed rows only and unobserved rows are re-zeroed, so the
-fill value never reaches the model. This drives a real Autoformer (encoder-decoder, so
-dec_inp is exercised) over one deterministic batch under forward_fill and zero_fill
-and requires the encoder input, decoder input and outputs to be bitwise equal.
-
-Also checks the MC_prediction adjacency, which is learned outside RevIN and only
-becomes fill-independent because _mc_graph_series blanks the imputed rows.
+Also checks that the MC_prediction adjacency is fill-independent.
 """
 import argparse
 import importlib.util
@@ -24,12 +16,7 @@ sys.path.insert(0, ROOT)
 
 
 def _load_model_module(name):
-    """Import models/<name>.py directly.
-
-    `from models import X` executes models/__init__.py, which pulls in Koopa ->
-    data_factory -> m4 -> patoolib; patoolib is not installed in this env and has
-    nothing to do with what is under test.
-    """
+    """Import models/<name>.py directly, skipping models/__init__.py's heavy imports."""
     spec = importlib.util.spec_from_file_location(
         f'_direct_{name}', os.path.join(ROOT, 'models', f'{name}.py'))
     mod = importlib.util.module_from_spec(spec)
@@ -41,9 +28,7 @@ from layers.StandardNorm import Normalize
 
 import os
 
-# Site paths come from the environment so the code is not tied to one cluster.
-#   BENCHMARK_ROOT -- directory containing Regular-Multivariate-Time-Series-Models/ and Irregular-Multivariate-Time-Series-Models/
-#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+# Site paths: BENCHMARK_ROOT (repo root) and DATA_ROOT (datasets).
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
 _DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
@@ -115,8 +100,7 @@ def test_encoder_and_decoder_inputs_are_fill_invariant():
     assert torch.equal(dec_ff, dec_zf), 'decoder input differs between fills under --mask_revin'
     print('ok  encoder AND decoder inputs are bitwise identical across ffill/zfill')
 
-    # control: without the mask the two arms must genuinely diverge, otherwise the
-    # test above would pass for the wrong reason.
+    # Control: without the mask the two arms must differ.
     h0 = _Harness(mask_revin=0, enc_in=b_ff[0].shape[-1])
     x0_ff, _ = h0.run(b_ff)
     x0_zf, _ = h0.run(b_zf)
@@ -136,8 +120,7 @@ def test_model_outputs_are_fill_invariant():
     cfg = argparse.Namespace(
         task_name='long_term_forecast', seq_len=SEQ_LEN, label_len=LABEL_LEN,
         pred_len=PRED_LEN, output_attention=False, enc_in=enc_in, dec_in=enc_in,
-        # embed='fixed' matches the loader's timeenc=0 stamps (month/day/weekday/hour
-        # as integers); 'timeF' would expect freq_map['d']==3 float columns instead.
+        # embed='fixed' matches the loader's timeenc=0 integer stamps.
         c_out=enc_in, d_model=16, embed='fixed', freq='d', dropout=0.0, factor=1,
         n_heads=2, d_ff=32, moving_avg=25, activation='gelu', e_layers=1, d_layers=1,
         revin=1, mask_revin=1,
@@ -175,8 +158,7 @@ def test_mc_prediction_adjacency_is_fill_invariant():
     print(f'ok  MC_prediction adjacency identical across fills '
           f'({adjs[0].shape[0]}x{adjs[0].shape[1]}, learned from observed rows only)')
 
-    # control: the un-blanked (imputed) arrays give different graphs, which is the
-    # behaviour this change removes.
+    # Control: the imputed arrays give different graphs.
     raw = [np.asarray(_ds(i).data_x) for i in ('forward_fill', 'zero_fill')]
     a_ff, a_zf = build_graph_matrix(raw[0]), build_graph_matrix(raw[1])
     assert not np.array_equal(a_ff, a_zf), \

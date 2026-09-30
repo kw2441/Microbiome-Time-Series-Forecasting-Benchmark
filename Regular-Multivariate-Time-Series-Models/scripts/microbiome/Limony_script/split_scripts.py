@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""
-Script to split Limony_script batch files into separate jobs for each dataset/CLR configuration.
-This allows for parallel execution and optimized resource allocation.
-"""
+"""Split Limony batch scripts into one job per dataset/CLR configuration."""
 
 import os
 import re
@@ -10,9 +7,7 @@ from pathlib import Path
 
 import os
 
-# Site paths come from the environment so the code is not tied to one cluster.
-#   BENCHMARK_ROOT -- directory containing Regular-Multivariate-Time-Series-Models/ and Irregular-Multivariate-Time-Series-Models/
-#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+# Site paths: BENCHMARK_ROOT (repo root) and DATA_ROOT (datasets).
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
 _DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))

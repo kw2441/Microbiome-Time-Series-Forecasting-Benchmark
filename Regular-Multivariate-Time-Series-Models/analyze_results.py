@@ -12,8 +12,7 @@ from collections import defaultdict
 from utils.simplex import simplex_project_np, simplex_project_observations
 import matplotlib.patches as mpatches
 
-# Site paths come from the environment so the code is not tied to one cluster.
-#   BENCHMARK_ROOT -- directory containing Regular-Multivariate-Time-Series-Models/ and Irregular-Multivariate-Time-Series-Models/
+# Site path: BENCHMARK_ROOT (repo root).
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
 
@@ -57,12 +56,7 @@ CATEGORY_COLORS = {
 
 MODEL_DISPLAY_NAMES = {
     'Nonstationary_Transformer': 'Stationary',
-    # The run directories carry the launcher's names, which record the version for
-    # one foundation model and not the other: the checkpoints are amazon/chronos-2
-    # and Salesforce/moirai-2.0-R-small, so both are version 2.  Labelling them
-    # 'Chronos2' and 'Moirai' made the pair look like different generations.  These
-    # two entries match common.MLAB in paper_figures/figures_codes, so the benchmark
-    # figures and the manuscript figures name them identically.
+    # Both checkpoints are version 2 (amazon/chronos-2, Salesforce/moirai-2.0-R-small).
     'Chronos2': 'Chronos-2',
     'Moirai': 'Moirai-2',
 }
@@ -90,7 +84,7 @@ METRIC_NAME_MAP = {
 
 
 def get_display_name(model_name):
-    """Return the display name for a model (renames Nonstationary_Transformer to Stationary)."""
+    """Display name for a model (Nonstationary_Transformer -> Stationary)."""
     return MODEL_DISPLAY_NAMES.get(model_name, model_name)
 
 
@@ -126,10 +120,7 @@ def make_category_legend(ax, model_names):
 
 
 def sort_models_by_category(model_names):
-    """Sort models so they are grouped by category, alphabetical within each group.
-
-    Models not in MODEL_CATEGORIES are placed at the end.
-    """
+    """Sort models by category, alphabetically within each; unknown models last."""
     def sort_key(m):
         cat = MODEL_CATEGORIES.get(m)
         cat_idx = CATEGORY_ORDER.index(cat) if cat in CATEGORY_ORDER else len(CATEGORY_ORDER)
@@ -138,12 +129,7 @@ def sort_models_by_category(model_names):
 
 
 def classify_method_type(model_name):
-    """
-    Classify whether a model is zero-shot or fine-tuned based on its name.
-
-    Zero-shot methods: TimesFM, Moirai, Chronos, MOMENT, UniTS, TiRex, etc.
-    Fine-tuned methods: Most traditional models
-    """
+    """True if the model is a zero-shot foundation model."""
     zero_shot_models = [
         'TimesFM', 'Moirai', 'Chronos', 'Chronos2', 'MOMENT', 'UniTS',
         'ForecastPFN', 'Lag-Llama', 'GPTSF', 'TiRex', 'Timer', 'Sundial'
@@ -162,17 +148,9 @@ _EVAL_TAG_RE = re.compile(
 
 
 def extract_results(base_path, exclude_models=None):
-    """
-    Extract mean, std, and individual values from results across iterations.
+    """Mean, std and per-iteration values of each metric per (model, dataset, seq_pred).
 
-    Folder name format:
-        long_term_forecast_{model_name}_{dataset_name}_{seq_len}_{pred_len}_{extra}
-        zero_shot_forecast_{model_name}_{dataset_name}_{seq_len}_{pred_len}_{extra}
-
-    Each folder contains iter0/, iter1/, ... subfolders, each with metric.json.
-
-    Returns:
-        DataFrame with columns: model_name, dataset_name, metric_name, mean, std, n_iters, method_type
+    Returns a DataFrame: model_name, dataset_name, metric_name, mean, std, n_iters, method_type.
     """
     if exclude_models is None:
         exclude_models = []
@@ -196,8 +174,7 @@ def extract_results(base_path, exclude_models=None):
 
     base_dir = Path(base_path)
 
-    # Nested layout (mirrors PyOmniTS):
-    #   {data}/{model_id}/{seq_len}_{pred_len}/{timestamp}/iter{N}/eval_*/metric.json
+    # Layout: {data}/{model_id}/{seq_len}_{pred_len}/{timestamp}/iter{N}/eval_*/metric.json
     for exp_dir in sorted(base_dir.glob('*/*/*/*')):
         if not exp_dir.is_dir():
             continue
@@ -207,14 +184,8 @@ def extract_results(base_path, exclude_models=None):
         if not re.match(r'^\d+(_\d+)?$', seq_pred):  # confirm this is the seq_pred level
             continue
 
-        # The model_id folder always ends with its real '_{seq_len}_{pred_len}'
-        # (the launch scripts set --model_id ${model_id}_${seq_len}_${pred_len}).
-        # Some training runs erroneously wrote extra seq_pred subfolders where
-        # seq_len had been mutated mid-run (e.g. a '12_3' model_id containing a
-        # spurious '3_3/' for iters 1-4). These do not match the model_id suffix
-        # and would otherwise create phantom seq_pred groups (and even collide
-        # with legitimate runs, e.g. 48_5's '12_5/' clobbering the real 12_5).
-        # Skip any seq_pred subfolder that disagrees with the model_id suffix.
+        # Skip seq_pred folders that disagree with model_id's _{seq_len}_{pred_len} suffix
+        # (written when seq_len was rewritten mid-run).
         m_expected_sp = re.search(r'_(\d+_\d+)$', model_id)
         if m_expected_sp and seq_pred != m_expected_sp.group(1):
             continue
@@ -231,16 +202,11 @@ def extract_results(base_path, exclude_models=None):
         if model_name in exclude_models:
             continue
 
-        # dataset_name = model_id minus the model prefix (data + variant),
-        # matching the previous flat-folder behaviour.
+        # dataset_name = model_id minus the model prefix.
         dataset_name = (model_id[len(model_name) + 1:]
                         if model_id.startswith(model_name + '_') else model_id)
 
-        # Some nested-layout runs bake the seq_pred into the model_id folder name
-        # (e.g. 'Autoformer_Chrismas_Genus_ffill_revin1_30_10'), leaving a redundant
-        # '_{seq_pred}' suffix on dataset_name.  seq_pred is captured separately, so
-        # strip it to keep names canonical (e.g. so they still end with '_revin1',
-        # which downstream figure filters require).
+        # Strip a seq_pred suffix baked into model_id.
         if seq_pred and dataset_name.endswith('_' + seq_pred):
             dataset_name = dataset_name[:-(len(seq_pred) + 1)]
 
@@ -263,8 +229,7 @@ def extract_results(base_path, exclude_models=None):
 
             if eval_folders:
                 active_eval_folders = eval_folders
-                # Collect from every eval folder so runs under different config
-                # tags are all represented (not just the alphabetically latest).
+                # Every eval folder, so all config tags are represented.
                 for eval_folder in active_eval_folders:
                     m = _EVAL_TAG_RE.match(eval_folder.name)
                     eval_config_tag = m.group(1) if m else 'eval_unknown'
@@ -296,21 +261,8 @@ def extract_results(base_path, exclude_models=None):
                     display_key = METRIC_NAME_MAP.get(raw_key, raw_key.upper())
                     seen_metrics[(model_name, dataset_name, seq_pred, eval_config_tag, exp_dir.name)][display_key].append(float(value))
 
-    # Select ONE run folder per (model, dataset, seq_pred, eval_config_tag):
-    # the most recent timestamp that actually produced metrics.
-    #
-    # Previously every timestamped run folder was pooled into a single average,
-    # so a stale pre-fix run and a clean post-fix rerun of the same config were
-    # averaged together (symptom: n_iters=7 or 10 where --itr 5 was requested,
-    # and BrayCurtis != (C/2)*MAE because the old run contained degenerate
-    # all-zero prediction rows). This mirrors Irregular-Multivariate-Time-Series-Models/analyze_results.py,
-    # which already keeps only the latest run folder per eval tag.
-    #
-    # Stamps are YYYY_MMDD_HHMM, so plain string comparison is chronological.
-    # Run folders that yielded no usable metric are skipped when picking the
-    # winner, so selecting "latest" can never leave a setting with no result:
-    # a cell disappears only if no run folder ever produced metrics, which was
-    # equally true before this change.
+    # Keep the latest run folder with metrics per (model, dataset, seq_pred, eval_config_tag),
+    # as the PyOmniTS analysis does; stamps sort chronologically.
     _best_run: dict[tuple, tuple] = {}
     for (model_name, dataset_name, seq_pred, eval_config_tag, run_stamp), metric_dict in seen_metrics.items():
         if not any(len(v) > 0 for v in metric_dict.values()):
@@ -341,13 +293,7 @@ def extract_results(base_path, exclude_models=None):
 
 
 def _simplex_proj(data):
-    """Normalize each non-NaN row to sum to 1; NaN rows are left as NaN.
-
-    An all-zero valid row becomes NaN (treated as a missing observation), so the
-    reconstructed windows here match what micro_loader.simplex_projection feeds
-    the models. Leaving it as zeros would mark it valid while its composition
-    sums to 0, which breaks BrayCurtis == (C/2) * MAE on the target side.
-    """
+    """Normalise each non-NaN row to sum to 1; all-zero rows become NaN, as in micro_loader."""
     return simplex_project_observations(data)
 
 
@@ -364,36 +310,18 @@ def _forward_fill(data):
     return out
 
 
-# ---------------------------------------------------------------------------
-# SeasonalNaive
-#
-# All naive baselines are computed from the PyOmniTS test arrays, using PyOmniTS'
-# own implementation.  Nothing is re-implemented here: a second copy is exactly
-# how the two pipelines drifted to different SeasonalNaive definitions before.
-# ---------------------------------------------------------------------------
+# SeasonalNaive: computed by PyOmniTS' compute_baselines on its own test arrays.
 
 _PYOMNITS_DIR = os.path.join(_BENCHMARK_ROOT, 'Irregular-Multivariate-Time-Series-Models')
 _PYOMNITS_SN = None
 
-# Excluded from the analysis entirely.  Neither has a seasonal period defined
-# (see _SEASONAL_PERIOD_DAYS in PyOmniTS' compute_baselines.py), so SeasonalNaive
-# silently degenerated to the plain naive forecast for them -- a baseline that was
-# not the baseline it was labelled as.  Re-admitting them requires defining a
-# period and a _RAW_SPEC entry there first.
+# Excluded: no seasonal period is defined for these families.
 _EXCLUDE_DATASET_FAMILIES = {'Chrismas', 'MC_Microbiome'}
 _EXCLUDE_DATASET_PREFIXES = ('Chrismas', 'MC_Microbiome')
 
 
 def _load_pyomnits_seasonal_naive():
-    """Import PyOmniTS' compute_baselines with PyOmniTS' own `utils` visible.
-
-    Both repos ship a top-level `utils`, and path order alone cannot pick the
-    right one: PyOmniTS' is a namespace package (no __init__.py) while TSL's is a
-    regular package, and a regular package always wins the path scan.  So the
-    `utils` entries are swapped out of sys.modules and a stand-in package pinned
-    to PyOmniTS' utils directory is installed for the duration of the import,
-    after which TSL's are put back.
-    """
+    """Import PyOmniTS' compute_baselines with PyOmniTS' own `utils` package swapped in."""
     global _PYOMNITS_SN
     if _PYOMNITS_SN is not None:
         return _PYOMNITS_SN
@@ -429,12 +357,7 @@ def _load_pyomnits_seasonal_naive():
 
 
 def _pyomnits_seasonal_naive(input_x, x_mask, pred_shape, iter_dir, tsl_dataset):
-    """SeasonalNaive on PyOmniTS arrays, delegated to PyOmniTS' own implementation.
-
-    Importing rather than re-implementing is what keeps these rows numerically
-    identical to the PyOmniTS analysis summary; a local copy is exactly how the
-    two pipelines drifted apart before.
-    """
+    """SeasonalNaive on PyOmniTS arrays via PyOmniTS' implementation."""
     _sn = _load_pyomnits_seasonal_naive()
 
     cfg = {}
@@ -460,12 +383,9 @@ def _pyomnits_seasonal_naive(input_x, x_mask, pred_shape, iter_dir, tsl_dataset)
 
 
 def _compute_metrics_for_baseline(pred, true, true_mask=None):
-    """Compute MAE, MSE, BrayCurtis, Pearson, and Cosine for baseline arrays.
+    """MAE, MSE, BrayCurtis, Pearson and Cosine for baseline arrays (N, pred_len, F).
 
-    pred / true: (n_samples, pred_len, n_features)
-    true_mask:   optional (n_samples, pred_len) bool; True = observed time step.
-                 Forward-filled target steps are excluded from all metrics.
-    Returns a dict keyed by METRIC_NAME_MAP raw keys.
+    true_mask (N, pred_len) excludes unobserved target steps.
     """
     n = pred.shape[0] * pred.shape[1]
     p2 = pred.reshape(n, -1)
@@ -512,28 +432,15 @@ def _pyomnits_to_tsl_dataset_name(name: str) -> str:
 
 
 def compute_pyomnits_baselines(pyomnits_results_dir: str) -> pd.DataFrame:
-    """
-    Compute MeanForecast and LastValueForecast baselines from the Irregular-Multivariate-Time-Series-Models
-    results directory.
+    """MeanForecast, LastValueForecast and SeasonalNaive from the PyOmniTS results.
 
-    Directory structure:
-      {results_dir}/{dataset_family}/{model_name}/{model_id}/{seq_pred}/{timestamp}/{iter}/{eval_folder}/input_x.npy
-
-    Dataset names are translated from PyOmniTS naming (_RelAbund) to TSL naming
-    (_NaN) so they align with the model results extracted from TSL storage.
-
-    Returns a DataFrame with the same columns as extract_results().
+    Dataset names are translated to TSL naming. Same columns as extract_results().
     """
     results = []
     seen = set()  # (tsl_dataset_name, seq_pred) already processed
 
     base_dir = Path(pyomnits_results_dir)
-    # ARMA is excluded as a source, not because of its metrics but because of its
-    # arrays: compute_arma.py stores input_x on a dense grid (one row per calendar
-    # step) instead of the irregular observation list every other model saves, so
-    # its windows do not correspond to the test windows the baselines are defined
-    # on.  ARMA sorts first alphabetically, so without this it would win the
-    # source selection for most pairs and force SeasonalNaive to fall back.
+    # ARMA is not a source: its saved input_x is on a dense grid, not the observation list.
     _BASELINE_MODEL_NAMES = {'LastValueForecast', 'MeanForecast', 'SeasonalNaive', 'ARMA'}
 
     for dataset_family_dir in sorted(base_dir.iterdir()):
@@ -545,7 +452,7 @@ def compute_pyomnits_baselines(pyomnits_results_dir: str) -> pd.DataFrame:
         for model_dir in sorted(dataset_family_dir.iterdir()):
             if not model_dir.is_dir():
                 continue
-            # Nested PyOmniTS layout: {dataset}/{model_id}/{seq_pred}/...  (model_name level removed)
+            # Nested PyOmniTS layout: {dataset}/{model_id}/{seq_pred}/...
             model_name = (model_dir.name.split(f"_{dataset_family_dir.name}", 1)[0]
                           if f"_{dataset_family_dir.name}" in model_dir.name
                           else model_dir.name.split('_')[0])
@@ -645,10 +552,7 @@ def compute_pyomnits_baselines(pyomnits_results_dir: str) -> pd.DataFrame:
                         last_val[:, np.newaxis, :], input_y.shape
                     ).copy()
 
-                    # SeasonalNaive: reuse PyOmniTS' canonical implementation on
-                    # PyOmniTS' own arrays, so these rows are identical to the
-                    # ones in the PyOmniTS analysis summary rather than a
-                    # second, independently-drifting copy.
+                    # SeasonalNaive from PyOmniTS' implementation on its own arrays.
                     pred_seasonal = _pyomnits_seasonal_naive(
                         input_x, x_mask, input_y.shape, iter_dir, tsl_dataset)
 
@@ -683,12 +587,9 @@ def compute_pyomnits_baselines(pyomnits_results_dir: str) -> pd.DataFrame:
 # ── colour constants ─────────────────────────────────────────────────────────
 
 def _draw_mixed_panel(ax, df_dataset, dataset_name, label=None, fontsize=11):
-    """
-    Draw bars (Pearson, Cosine) on *ax* (left y-axis) and lines (MAE, MSE,
-    BrayCurtis) on a twinx right y-axis.  Returns (ax, ax2).
+    """Bars (Pearson, Cosine) on ax and lines (MAE, MSE, BrayCurtis) on a twin axis.
 
-    All models (including zero-shot foundation models) are drawn together; no
-    method-type splitting is performed.
+    Returns (ax, ax2).
     """
     model_names = sort_models_by_category(df_dataset['model_name'].unique())
     n_models = len(model_names)
@@ -776,10 +677,7 @@ def _draw_mixed_panel(ax, df_dataset, dataset_name, label=None, fontsize=11):
 
 
 def create_mixed_metrics_plot(df_dataset, dataset_name, output_dir):
-    """
-    Single-dataset figure: Pearson/Cosine bars (left axis),
-    MAE/MSE/BrayCurtis lines (right axis).
-    """
+    """Single-dataset figure: Pearson/Cosine bars, MAE/MSE/BrayCurtis lines."""
     n_models = len(df_dataset['model_name'].unique())
     fig, ax = plt.subplots(figsize=(max(8, n_models * 1.2), 6))
     _draw_mixed_panel(ax, df_dataset, dataset_name, fontsize=11)
@@ -792,10 +690,7 @@ def create_mixed_metrics_plot(df_dataset, dataset_name, output_dir):
 
 
 def create_dataset_plots(df, dataset_name, output_base_dir):
-    """
-    Create a single mixed-metrics plot for the specified dataset, with all
-    models (zero-shot and fine-tuned alike) shown together.
-    """
+    """Mixed-metrics plot for one dataset, all models together."""
     dataset_df = df[df['dataset_name'] == dataset_name].copy()
 
     if len(dataset_df) == 0:
@@ -809,9 +704,7 @@ def create_dataset_plots(df, dataset_name, output_base_dir):
 
 
 def create_combined_metrics_figure(df, dataset_names, output_path, labels, ncols=2):
-    """
-    Multi-panel figure: one mixed-metrics panel per dataset.
-    """
+    """One mixed-metrics panel per dataset."""
     n_panels = len(dataset_names)
     nrows = (n_panels + ncols - 1) // ncols
 
@@ -848,9 +741,7 @@ def create_combined_metrics_figure(df, dataset_names, output_path, labels, ncols
 
 
 def create_all_combined_figures(df, output_base_dir):
-    """
-    Create combined multi-panel figures grouped by dataset family.
-    """
+    """Combined multi-panel figures per dataset family."""
     import string
 
     all_datasets = df['dataset_name'].unique()
@@ -920,24 +811,13 @@ _SPOT_COMMUNITIES = [
 ]
 
 
-# Every fill arm that gets its own panel. Fill-agnostic rows (baselines, _mrevin1)
-# are duplicated across all of them. 'mfill' is the zero-shot-only window-local
-# mean fill (--impute mean_fill). 'nofill' is the zero-shot-only unfilled arm
-# (--impute none): the input window keeps its NaN and the model's own isnan-derived
-# observation mask handles the missingness, so it is only run for Chronos2/Moirai/
-# TiRex. Note none of these tags is a substring of another, which _detect_fill's
-# substring test relies on.
+# Fill arms with their own panel ('mfill', 'nofill' are zero-shot only); fill-agnostic
+# rows are duplicated across them. No tag is a substring of another.
 _FILLS = ('ffill', 'zfill', 'mfill', 'nofill')
 
 
 def _detect_fill(name):
-    """Return 'ffill', 'zfill', 'mfill', 'nofill', or None (fill-agnostic).
-
-    'mfill'/'nofill' must be recognised, not left to fall through to None: an
-    unrecognised fill is treated as fill-agnostic and duplicated into every other
-    fill panel, where drop_duplicates in _canonicalize_datasets would let it
-    displace the real ffill/zfill rows and corrupt those figures.
-    """
+    """Return 'ffill', 'zfill', 'mfill', 'nofill', or None (fill-agnostic)."""
     for fill in _FILLS:
         if fill in name:
             return fill
@@ -945,16 +825,10 @@ def _detect_fill(name):
 
 
 def _parse_dataset(name):
-    """
-    Identify the (family, key) of a microbiome dataset name, or None if not
-    recognised.  `key` is the per-panel discriminator within a family:
-    taxonomy level (Limony/Chrismas), SPOT community, or tongue subject (F4/M3);
-    '' for single-panel families (EastSound, MovingPic).
+    """Return (family, key) for a microbiome dataset name, or None.
 
-    Neural-model names (e.g. 'Class_Limony_ffill_revin1', 'Eukaryotic18S_zfill_revin1'),
-    zero-shot names carrying no variant suffix at all (e.g. 'EastSound_zfill'),
-    and baseline names (e.g. 'Limony_Class_standard_NaN_norm1',
-    'SPOT_Eukaryotic_NaN_norm1') both map to the same (family, key).
+    key is the panel within a family (taxonomic level, SPOT community, tongue
+    subject), or '' for single-panel families.
     """
     if 'Limony' in name:
         for lvl in _TAXONOMY_LEVELS:
@@ -970,8 +844,7 @@ def _parse_dataset(name):
         for c in _SPOT_COMMUNITIES:
             if c in name:
                 return ('SPOT', c)
-    # Match both the raw neural/baseline naming ('F4_Tongue_...',
-    # 'moving_tongue_F4_Tongue_...') and the canonical form ('MovingTongue_F4_...').
+    # Raw and canonical tongue names.
     if '_Tongue_' in name or name.startswith('MovingTongue'):
         for subj in ('F4', 'M3'):
             if subj in name:
@@ -986,18 +859,12 @@ def _parse_dataset(name):
 
 _VARIANTS = ('revin1', 'mrevin1')
 
-# Baselines and zero-shot models never run RevIN at all, so whatever suffix their
-# model_id happens to carry is decoration; they belong in every variant panel.
+# Baselines and zero-shot models run no RevIN; they belong in every variant panel.
 _BASELINE_NAMES = {'LastValueForecast', 'MeanForecast', 'SeasonalNaive'}
 
 
 def _detect_variant(name):
-    """Return the RevIN variant token in a dataset name, or None if variant-agnostic.
-
-    '_mrevin1' must be tested before '_revin1'. They do not actually collide
-    ('x_mrevin1'.endswith('_revin1') is False, since 'm' != '_'), but ordering them
-    this way keeps the intent obvious.
-    """
+    """Return the RevIN variant token in a dataset name, or None if variant-agnostic."""
     for suffix, token in (('_mrevin1', 'mrevin1'),
                           ('_revin0', 'revin0'),
                           ('_revin1', 'revin1'),
@@ -1017,20 +884,10 @@ def _canonical_name(family, key, fill, variant='revin1'):
 
 
 def _canonicalize_datasets(df):
-    """
-    Rename every recognised microbiome dataset to a canonical
-    '{family}_{key}_{fill}_{variant}' name so neural-model and baseline naming
-    conventions collapse onto the same panels.
+    """Rename microbiome datasets to '{family}_{key}_{fill}_{variant}'.
 
-    Rows that are agnostic on an axis are duplicated across it: fill-agnostic rows
-    (baselines stored under a single norm, and the fill-independent _mrevin1 runs)
-    appear in BOTH fill panels, and variant-agnostic rows (baselines, zero-shot
-    models -- neither runs RevIN) appear in every variant panel.  Unrecognised
-    datasets are passed through unchanged.
-
-    The variant must be part of the canonical name: without it a _mrevin1 row would
-    be renamed into the _revin1 panel and then silently dropped by the
-    drop_duplicates below, corrupting the existing revin1 figures.
+    Fill-agnostic rows are duplicated into every fill panel and variant-agnostic
+    rows (baselines, zero-shot) into every variant panel.
     """
     out_rows = []
     for _, row in df.iterrows():
@@ -1061,20 +918,7 @@ def _canonicalize_datasets(df):
 
 
 def create_variant_figures(df, output_base_dir, variants=_VARIANTS):
-    """
-    Create combined figures for each RevIN variant ('revin1', 'mrevin1').
-
-    Dataset names are first canonicalized to '{family}_{key}_{fill}_{variant}' so
-    neural-model and baseline naming conventions collapse onto the same panels.
-    Every family is rendered once per (fill, variant), producing one combined
-    figure per group.  Fill-agnostic rows are duplicated into both fills, and
-    baselines / zero-shot models -- which run no RevIN -- appear in every variant
-    panel.  Zero-shot models are drawn alongside every other model (no
-    method-type split).
-
-    revin1 and mrevin1 get *separate* figures rather than a head-to-head within
-    one panel; comparing them means reading two files side by side.
-    """
+    """Combined figures for each RevIN variant ('revin1', 'mrevin1'), one per fill."""
     import string
 
     df = _canonicalize_datasets(df)
@@ -1141,10 +985,7 @@ create_revin1_figures = create_variant_figures
 
 
 def _base_dataset_name(name: str) -> str:
-    """Strip transformation suffixes (_revin0/_revin1/_mrevin1/_norm1, _softmax1).
-
-    '_norm1' is the legacy spelling of '_revin1' and stays recognised so older
-    result folders still collapse onto the same base name."""
+    """Strip transformation suffixes (_revin0/_revin1/_mrevin1/_norm1, _softmax1)."""
     for suffix in ('_mrevin1', '_revin0', '_revin1', '_norm1', '_softmax1'):
         if name.endswith(suffix):
             return name[:-len(suffix)]
@@ -1190,8 +1031,7 @@ def main():
     )
     args = parser.parse_args()
 
-    # Default is merge-preserving: existing analysis_results content is updated
-    # in place, never discarded because a dataset is missing from this scan.
+    # Merge into existing analysis_results by default.
     incremental = not args.overwrite
 
     exclude_models = [m.strip() for m in args.exclude_models.split(',') if m.strip()]
@@ -1207,9 +1047,7 @@ def main():
 
     df = extract_results(base_results_dir, exclude_models=exclude_models)
 
-    # Drop excluded datasets at the single point every scanned row passes through,
-    # so they cannot re-enter from storage, from the incremental merge, or from a
-    # future results path.
+    # Drop excluded datasets where every scanned row passes.
     if len(df) > 0:
         n_before = len(df)
         df = df[~df['dataset_name'].astype(str)
@@ -1222,13 +1060,8 @@ def main():
         print("No results found!")
         return
 
-    # Models treated as baselines: always merged into every config-tag's DataFrame
-    # so they appear in every PDF regardless of their eval_config_tag.
-    # (_BASELINE_NAMES is module-level; _canonicalize_datasets needs it too.)
 
-    # Gate for skipping re-computation of naive baselines only.
-    # Gate on SeasonalNaive specifically — it is always co-computed with the others;
-    # if it is present, all three were computed together in a prior run.
+    # Skip naive baselines already computed (SeasonalNaive is computed with the others).
     _MEAN_LAST_NAMES = {'LastValueForecast', 'MeanForecast', 'SeasonalNaive'}
     existing_baseline_keys = set(
         zip(
@@ -1251,9 +1084,7 @@ def main():
             )].reset_index(drop=True)
             if len(df_pyomnits) > 0:
                 df = pd.concat([df, df_pyomnits], ignore_index=True)
-                # Register both the exact name AND its base name (without _revin1 etc.)
-                # so the TSL fallback doesn't recompute for the same community under
-                # a different naming convention.
+                # Register exact and base names.
                 for ds, sp in zip(df_pyomnits['dataset_name'], df_pyomnits['seq_pred']):
                     existing_baseline_keys.add((ds, sp))
                     existing_baseline_keys.add((_base_dataset_name(ds), sp))
@@ -1263,25 +1094,11 @@ def main():
     else:
         print(f"\n[info] PyOmniTS results dir not found — skipping PyOmniTS baselines.")
 
-    # The TSL-storage baseline path has been retired.  It recomputed the naive
-    # baselines on the gridded, forward-filled series with its own row-based
-    # 80/10/10 split, which is a different test set from the one the PyOmniTS
-    # arrays define -- so its numbers could never agree with the PyOmniTS
-    # analysis summary, and because both paths emitted the same '_NaN' dataset
-    # names the disagreement was invisible in the CSV.  PyOmniTS is now the sole
-    # source of baseline rows; a (dataset, seq_pred) pair with no PyOmniTS run
-    # simply has no baseline rather than a silently incomparable one.
+    # Baselines come from PyOmniTS only.
 
-    # Baseline rows are fill-agnostic (single norm, no ffill/zfill).  They are
-    # duplicated into both fill variants during dataset canonicalization, inside
-    # create_revin1_figures, so no explicit expansion is needed here.
+    # Baseline rows are duplicated into both fills during canonicalisation.
 
-    # ── Group by eval_config_tag; run full pipeline per group ────────────────
-    # Zero-shot foundation models store metric.json directly at the iter level
-    # (no eval_* config subfolder), so extract_results tags them 'eval_unknown'.
-    # Like the naive baselines, they are tag-agnostic: merge them into every
-    # config tag's figures so they are compared alongside the fine-tuned models
-    # (instead of being stranded in a separate eval_unknown directory).
+    # Baselines and zero-shot models (tag eval_unknown) join every eval_config_tag group.
     is_baseline     = df['model_name'].isin(_BASELINE_NAMES)
     is_zero_shot    = df['model_name'].apply(
         lambda m: classify_method_type(m) == 'zero-shot')
@@ -1316,8 +1133,7 @@ def main():
 
         csv_path = output_base_dir / 'results_summary.csv'
 
-        # seq_pred values actually produced by this scan — in merge mode only
-        # these get their figures redrawn.
+        # seq_pred values from this scan; only these are redrawn in merge mode.
         scanned_seq_preds = sorted(tag_df['seq_pred'].dropna().unique()) \
             if 'seq_pred' in tag_df.columns else []
 
@@ -1338,9 +1154,7 @@ def main():
                 print(f"  Incremental merge: {n_old} existing + {len(scanned_seq_preds)} "
                       f"scanned seq_pred → {len(tag_df)} rows ({len(tag_df) - n_old:+d})")
 
-        # Final gate: the incremental merge pulls rows back in from the stored
-        # CSV, so excluded datasets have to be dropped here too, not only from
-        # the fresh scan.
+        # Drop excluded datasets again after the merge.
         tag_df = tag_df[~tag_df['dataset_name'].astype(str)
                           .str.startswith(_EXCLUDE_DATASET_PREFIXES)].reset_index(drop=True)
 
@@ -1376,9 +1190,7 @@ def main():
                 seq_output_dir = output_base_dir
             seq_output_dir.mkdir(parents=True, exist_ok=True)
 
-            # Figures for datasets present in this scan are overwritten in place
-            # by create_revin1_figures; PDFs for datasets absent from the current
-            # scan are left untouched rather than deleted (see --overwrite).
+            # Figures of datasets absent from this scan are kept unless --overwrite.
             if args.overwrite:
                 stale_pdfs = list(seq_output_dir.rglob('*.pdf'))
                 for pdf in stale_pdfs:

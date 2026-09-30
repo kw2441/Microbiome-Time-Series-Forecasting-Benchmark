@@ -15,8 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from utils.metrics import metric as compute_metrics
 from utils.tools import simplex_project_np
 
-# Site paths come from the environment so the code is not tied to one cluster.
-#   BENCHMARK_ROOT -- directory containing Regular-Multivariate-Time-Series-Models/ and Irregular-Multivariate-Time-Series-Models/
+# Site path: BENCHMARK_ROOT (repo root).
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
 
@@ -24,9 +23,7 @@ _EVAL_TAG_RE = re.compile(
     r'^(eval_loss\w+_softmax\d+_simplexproj\d+)_\d{4}_\d{4}_\d{4}$'
 )
 
-# Data-quality filter: for these models, ignore stale run folders dated before
-# the cutoff under the given config tag (run-folder names are timestamped
-# YYYY_MMDD_HHMM, so string comparison is chronological).
+# Ignore these models' run folders dated before the cutoff (YYYY_MMDD_HHMM sorts chronologically).
 _STALE_RUN_FILTERS = [
     {
         'models': {'GraFITi', 'HyperIMTS'},
@@ -63,40 +60,20 @@ def _run_dir_eval_tag(run_dir: Path) -> str:
 
 
 def _canonicalize_variant(name: str) -> str:
-    """Rewrite the legacy '_norm1' variant suffix to the canonical '_revin1'.
-
-    Both spell the same thing: a run with --revin 1. PyOmniTS wrote '_norm1' until
-    the naming was unified with the TSLib arm, so 242 existing result directories
-    still carry it. Normalising here keeps old and new results in one panel and
-    means nothing downstream has to know about the old spelling.
-    """
+    """Rewrite the legacy '_norm1' suffix to '_revin1' (both mean --revin 1)."""
     if name.endswith('_norm1'):
         return name[:-len('_norm1')] + '_revin1'
     return name.replace('_norm1_', '_revin1_')
 
 
-# Datasets excluded from the analysis entirely: no seasonal period is defined
-# for either (see _SEASONAL_PERIOD_DAYS in compute_baselines.py), so
-# SeasonalNaive silently degenerated to the plain naive forecast for them.
+# Excluded datasets: no seasonal period is defined for them.
 _EXCLUDE_DATASET_PREFIXES = ('Chrismas', 'MC_Microbiome')
 
 
 def extract_results(base_path):
-    """
-    Extract mean, std, and individual values from results across iterations.
+    """Mean, std and per-iteration values of each metric, from the latest run per eval_config_tag.
 
-    Directory structure:
-      {model_id}/{seq_pred}/{timestamp}/iter{N}/eval_{ts}/metric.json
-
-    When multiple timestamp folders exist for a (model_id, seq_pred) pair, they are
-    grouped by eval_config_tag and the latest run per tag is used. This ensures a
-    model re-run under a different config does not shadow its results under a prior
-    config.
-
-    Returns:
-        DataFrame with columns: model_name, model_id, model, dataset_name,
-        seq_pred, metric_name, mean, std, values, n_iters, run_folder,
-        eval_config_tag
+    Layout: {model_id}/{seq_pred}/{timestamp}/iter{N}/eval_{ts}/metric.json
     """
     results = []
 
@@ -124,10 +101,7 @@ def extract_results(base_path):
                 model = model_name
                 dataset_name = model_id
 
-            # '_norm1' is the legacy spelling of '_revin1' -- the same --revin 1 runs,
-            # named before both pipelines standardised on '_revin1'. Canonicalise on
-            # read so result directories written under either spelling land in the
-            # same panel, instead of every downstream check having to know both.
+            # Legacy '_norm1' is '_revin1'; canonicalise on read.
             dataset_name = _canonicalize_variant(dataset_name)
 
             for seq_pred_dir in model_id_dir.iterdir():
@@ -207,10 +181,9 @@ BAR_WIDTH    = 0.35
 
 
 def _draw_mixed_panel(ax, df_dataset, dataset_name, label=None, fontsize=11):
-    """
-    Draw bars (Pearson, Cosine) on *ax* (left y-axis) and lines (MAE, MSE,
-    BrayCurtis) on a twinx right y-axis.  Returns (ax, ax2, handles, labels)
-    for legend construction.
+    """Bars (Pearson, Cosine) on ax and lines (MAE, MSE, BrayCurtis) on a twin axis.
+
+    Returns (ax, ax2, handles, labels).
     """
     _baselines = {'LastValueForecast', 'MeanForecast', 'SeasonalNaive', 'ARMA'}
     all_models = df_dataset['model_name'].unique()
@@ -296,9 +269,7 @@ def _draw_mixed_panel(ax, df_dataset, dataset_name, label=None, fontsize=11):
 
 
 def create_combined_metrics_figure(df, dataset_names, output_path, labels, ncols=2):
-    """
-    Multi-panel figure: one mixed-metrics panel per dataset.
-    """
+    """One mixed-metrics panel per dataset."""
     n_panels = len(dataset_names)
     nrows = (n_panels + ncols - 1) // ncols
 
@@ -334,9 +305,7 @@ def create_combined_metrics_figure(df, dataset_names, output_path, labels, ncols
 
 
 def create_all_combined_figures(df, output_base_dir, softmax_tag=''):
-    """
-    Create combined figures for EastSound_RelAbund and Limony_standard_RelAbund only.
-    """
+    """Combined figures for EastSound_RelAbund and Limony_standard_RelAbund."""
     import string
 
     all_datasets = df['dataset_name'].unique()
@@ -414,12 +383,7 @@ def create_all_combined_figures(df, output_base_dir, softmax_tag=''):
 
 
 def _load_test_arrays_via_data_provider(configs_path: Path):
-    """
-    When input_x.npy/input_y.npy are absent (save_arrays=0), reconstruct the test
-    split from the original dataset file using the stored configs.yaml.
-
-    Returns (input_x, input_y, x_mask, y_mask) as numpy arrays, or None on failure.
-    """
+    """Rebuild the test split from configs.yaml when the arrays were not saved; None on failure."""
     import torch
     import yaml as _yaml
 
@@ -474,12 +438,7 @@ def _load_test_arrays_via_data_provider(configs_path: Path):
 
 def _seasonal_naive_forecast(input_x, x_mask, pred_shape, iter_dir=None,
                              dataset_name=None):
-    """SeasonalNaive, delegated to the canonical implementation in
-    compute_baselines so this module cannot drift from it again.
-
-    The period and the window timestamps are resolved there from the run's
-    configs.yaml; see compute_baselines._seasonal_naive_forecast.
-    """
+    """SeasonalNaive via compute_baselines._seasonal_naive_forecast (single implementation)."""
     import yaml
     from compute_baselines import _seasonal_naive_forecast as _sn
 
@@ -508,16 +467,8 @@ def _seasonal_naive_forecast(input_x, x_mask, pred_shape, iter_dir=None,
 
 
 def compute_baseline_metrics(base_path):
-    """
-    Compute MeanForecast, LastValueForecast, and SeasonalNaive baselines for each
-    unique (dataset_name, seq_pred) combination found under base_path.
-
-    Uses the latest timestamp folder per (dataset_name, seq_pred).
-
-    When input_x.npy/input_y.npy are absent (save_arrays=0), falls back to loading
-    test data directly from the original dataset via data_provider + configs.yaml.
-
-    Returns a DataFrame with the same columns as extract_results().
+    """MeanForecast, LastValueForecast and SeasonalNaive per (dataset_name, seq_pred), from
+    the latest run (or data_provider when arrays are missing). Same columns as extract_results().
     """
     results = []
     seen = set()
@@ -681,12 +632,7 @@ def compute_baseline_metrics(base_path):
 
 
 def create_revin1_figures(df, output_base_dir, softmax_tag=''):
-    """
-    Create individual and combined figures for all _revin1 datasets.
-
-    Legacy '_norm1' directories are canonicalised to '_revin1' on read, so both
-    appear here together.
-    """
+    """Individual and combined figures for all _revin1 datasets."""
     import string
 
     revin1_datasets = sorted(d for d in df['dataset_name'].unique()
@@ -784,12 +730,7 @@ def _base_dataset_name(name: str) -> str:
 
 
 def _expand_model_to_variants(df: pd.DataFrame, model_name: str) -> pd.DataFrame:
-    """
-    ARMA results are stored under stripped base dataset_names
-    (e.g. 'EastSound_RelAbund'). Neural models use full variant names
-    (e.g. 'EastSound_RelAbund_revin1'). Duplicate rows for each matching
-    variant so the model appears on the same comparison charts.
-    """
+    """Copy ARMA rows (stored under base dataset names) to each variant name."""
     all_names = set(df["dataset_name"].unique())
     mask  = df["model_name"] == model_name
     bases = df.loc[mask, "dataset_name"].unique()
@@ -850,17 +791,10 @@ def main():
     )
     args = parser.parse_args()
 
-    # Default is merge-preserving: existing analysis_results content is updated
-    # in place, never discarded because a dataset is missing from this scan.
+    # Merge into existing analysis_results by default.
     incremental = not args.overwrite
 
-    # Chrismas and MC_Microbiome are excluded from the analysis (see
-    # _EXCLUDE_DATASET_PREFIXES): no seasonal
-    # period is defined for either (see _SEASONAL_PERIOD_DAYS in
-    # compute_baselines.py), so SeasonalNaive silently degenerated to the plain
-    # naive forecast there and their panels carried a baseline that was not the
-    # baseline it was labelled as.  Re-adding them requires defining a period and
-    # a _RAW_SPEC entry first.
+    # Chrismas and MC_Microbiome are excluded (no seasonal period defined).
     datasets_to_process = ['SPOT', 'Limony', 'EastSound', 'moving_tongue']
     base_results_dir = args.results_dir
     output_root = Path(args.output_dir)
@@ -920,16 +854,13 @@ def main():
 
     df = pd.concat(all_dfs, ignore_index=True)
 
-    # On-disk folder name matches the display label directly (no remapping):
-    #   ARMA/ (compute_arma.py — per-taxon independent ARMA) → "ARMA"
+    # ARMA's folder name is its display label.
 
     # Expand ARMA rows so they appear on the same charts as neural models.
     print("\nExpanding ARMA rows to match neural-model variant dataset names...")
     df = _expand_model_to_variants(df, 'ARMA')
 
-    # ── Group by eval_config_tag; run full pipeline per group ────────────────
-    # ARMA is tag-agnostic: its eval_config_tag won't match neural model tags,
-    # so we always include it alongside baselines in every group.
+    # Group by eval_config_tag; ARMA is tag-agnostic and joins every group.
     _TAG_AGNOSTIC_MODELS = {'ARMA'}
 
     is_baseline     = df['model_name'].isin(_BASELINE_NAMES)
@@ -962,8 +893,7 @@ def main():
 
         csv_path = output_base_dir / 'results_summary.csv'
 
-        # seq_pred values actually produced by this scan — in incremental mode
-        # only these get their figures redrawn.
+        # seq_pred values from this scan; only these are redrawn incrementally.
         scanned_seq_preds = sorted(tag_df['seq_pred'].dropna().unique())
 
         if incremental and csv_path.exists():
@@ -983,11 +913,7 @@ def main():
                 print(f"  Incremental merge: {n_old} existing + {len(scanned_seq_preds)} "
                       f"scanned seq_pred → {len(tag_df)} rows ({len(tag_df) - n_old:+d})")
 
-                # Re-expand against the merged frame: a scan containing only
-                # tag-agnostic models (e.g. an ARMA-only rerun) has no neural
-                # variant names to expand onto, so the earlier expansion was a
-                # no-op. The stored rows supply them. keep='first' preserves
-                # values already on disk.
+                # Re-expand ARMA against the merged frame (an ARMA-only scan has no variant names).
                 n_pre = len(tag_df)
                 tag_df = (_expand_model_to_variants(tag_df, 'ARMA')
                             .drop_duplicates(subset=key, keep='first')
@@ -995,9 +921,7 @@ def main():
                 if len(tag_df) != n_pre:
                     print(f"  Post-merge variant expansion: {len(tag_df) - n_pre:+d} rows")
 
-        # Final gate: the incremental merge pulls rows back in from the stored
-        # CSV, so excluded datasets have to be dropped here too, not only by
-        # leaving them out of datasets_to_process.
+        # Drop excluded datasets again after the merge.
         tag_df = tag_df[~tag_df['dataset_name'].astype(str)
                           .str.startswith(_EXCLUDE_DATASET_PREFIXES)].reset_index(drop=True)
 

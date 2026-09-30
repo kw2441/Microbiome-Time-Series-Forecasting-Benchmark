@@ -1,9 +1,4 @@
-"""Compute the statistics the manuscript reports, from build_score_matrix.py's outputs.
-
-Reads score_matrix_braycurtis.csv, score_matrix_seed_sd.csv and method_families.csv
-from --matrix-dir (default: this folder) and writes benchmark_statistics.csv, one
-row per reported quantity, plus per-method and per-series tables. Every number is
-computed over each method's own defined settings.
+"""Compute the statistics the manuscript reports from build_score_matrix.py outputs.
 
 Usage: python analysis/benchmark_statistics.py [--matrix-dir PATH]
 """
@@ -22,8 +17,7 @@ BACKBONE = {'DLinear': 'Linear / MLP', 'TSMixer': 'Linear / MLP', 'MC-prediction
 
 
 def rank_percentile(bc):
-    """Within-setting rank percentile among the methods defined in that setting
-    (0 = most accurate, 1 = least)."""
+    """Within-setting rank percentile among defined methods (0 = best, 1 = worst)."""
     r = bc.rank(axis=0, method='average')
     return (r - 1).div(bc.notna().sum(axis=0) - 1, axis=1)
 

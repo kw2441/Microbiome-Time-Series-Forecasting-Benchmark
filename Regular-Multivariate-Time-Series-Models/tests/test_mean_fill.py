@@ -1,18 +1,6 @@
-"""Verify --impute mean_fill is a correct, window-local mean fill.
+"""--impute mean_fill must fill each window's missing rows with its observed mean.
 
-Run directly:  python tests/test_mean_fill.py
-
-mean_fill exists for the zero-shot arm (Chronos2 / Moirai), which sees the raw
-input window -- no RevIN, no training -- so the fill value IS the signal. It fills
-each unobserved row of an input window with the mean of that window's observed
-rows, which is the one fill that neither invents a trend (forward_fill) nor drags
-the window off the simplex toward the origin (zero_fill).
-
-Checks, on all four datasets the zero-shot scripts cover:
-  1. every window's unobserved rows equal that window's observed-row mean, exactly;
-  2. the fill is genuinely window-local, not a series-level mean;
-  3. observed rows and row_mask are untouched -- identical to the ffill/zfill arms;
-  4. windows are dense (no NaN reaches the model).
+Also checks that observed rows and row_mask are unchanged and no NaN remains.
 """
 import argparse
 import os
@@ -26,16 +14,13 @@ from data_provider.micro_loader import (
     Dataset_EastSound, Dataset_Limony, Dataset_MovingQiita, Dataset_SPOT,
 )
 
-# Site paths come from the environment so the code is not tied to one cluster.
-#   BENCHMARK_ROOT -- directory containing Regular-Multivariate-Time-Series-Models/ and Irregular-Multivariate-Time-Series-Models/
-#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+# Site paths: BENCHMARK_ROOT (repo root) and DATA_ROOT (datasets).
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
 DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
 
-# (label, class, root_path, data_path, freq, seq_len, label_len, pred_len)
-# seq_len/label_len are passed exactly as the scripts pass them: hours for
-# EastSound (the loader converts to 4-hourly rows), grid rows elsewhere.
+# (label, class, root_path, data_path, freq, seq_len, label_len, pred_len);
+# seq_len is in hours for EastSound, grid rows elsewhere.
 CASES = [
     ('EastSound', Dataset_EastSound,
      f'{DATA_ROOT}/Metagenomics_Sci_Data', 'mts_preprocessed_4h_backup.csv',
@@ -53,12 +38,10 @@ CASES = [
 
 def _build(case, impute, flag='test'):
     _, cls, root, path, freq, seq_len, label_len, pred_len = case
-    # Fresh Namespace per build: Dataset_EastSound converts seq_len hours -> rows
-    # in place and latches _eastsound_size_converted on args to avoid re-dividing.
+    # Fresh Namespace per build: EastSound converts seq_len in place.
     args = argparse.Namespace(augmentation_ratio=0, mask_revin=0, seq_len=seq_len,
                               label_len=label_len, pred_len=pred_len)
-    # timeenc=1 is what data_factory passes under the default --embed timeF, i.e.
-    # what every script here actually runs.
+    # timeenc=1, as data_factory passes under the default --embed timeF.
     return cls(args=args, root_path=root, data_path=path, flag=flag,
                size=[seq_len, label_len, pred_len], features='M', target='OT',
                timeenc=1, freq=freq, use_clr=False, impute=impute)
@@ -98,11 +81,7 @@ def test_window_rows_equal_that_windows_observed_mean(case):
 
 
 def test_fill_is_window_local(case):
-    """A shared missing row must get different values in different windows.
-
-    This is what separates mean_fill from a series-level mean: the same grid row,
-    seen from two windows with different observed neighbours, is filled differently.
-    """
+    """A shared missing row must be filled differently in different windows."""
     name = case[0]
     ds = _build(case, 'mean_fill')
     # row -> list of (window index, filled value) for every window covering it
@@ -144,8 +123,7 @@ def test_observations_and_mask_survive(case):
         assert np.allclose(ds_mean.data_x[obs], other.data_x[obs], rtol=0, atol=0), \
             f'{name}: mean_fill perturbed OBSERVED rows relative to {label}'
 
-    # Control: on the missing rows the arms must actually disagree, otherwise the
-    # checks above would pass on a no-op implementation.
+    # Control: the fill arms must differ on missing rows.
     missing = ~ds_mean.row_mask[:, 0].astype(bool)
     if missing.any():
         i0 = ds_mean.window_starts[0]

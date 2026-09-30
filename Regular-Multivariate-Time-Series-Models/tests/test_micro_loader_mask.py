@@ -1,11 +1,4 @@
-"""Verify micro_loader emits a correct per-row observation mask.
-
-Run directly:  python tests/test_micro_loader_mask.py
-
-Checks the three things --mask_revin depends on: the mask reaches the batch with the
-right shape, it really is the pre-imputation validity pattern, and it is identical
-across --impute arms (which is what makes masked runs fill-agnostic).
-"""
+"""micro_loader must emit the pre-imputation observation mask, identical across --impute arms."""
 import argparse
 import os
 import sys
@@ -20,9 +13,7 @@ from data_provider.micro_loader import Dataset_Chrismas, forward_impute, zero_im
 
 import os
 
-# Site paths come from the environment so the code is not tied to one cluster.
-#   BENCHMARK_ROOT -- directory containing Regular-Multivariate-Time-Series-Models/ and Irregular-Multivariate-Time-Series-Models/
-#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+# Site paths: BENCHMARK_ROOT (repo root) and DATA_ROOT (datasets).
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
 _DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
@@ -62,12 +53,8 @@ def test_batch_carries_mask():
     print(f'ok  batch is a 5-tuple, mask {tuple(mask.shape)} {mask.dtype}, binary')
 
 
-def test_route_b_anchors_on_observed_row():
-    """Every window starts on an observation, so masked count >= 1 always holds.
-
-    This is the real guarantee behind RevIN's clamp(min=1) -- the clamp is a
-    belt-and-braces guard, not something the sampler actually relies on.
-    """
+def test_windows_anchor_on_observed_row():
+    """Every window starts on an observation, so each has at least one observed row."""
     for flag in ('train', 'val', 'test'):
         ds = _build('forward_fill', flag=flag)
         loader = DataLoader(ds, batch_size=64, shuffle=False)
@@ -87,8 +74,7 @@ def test_row_mask_is_the_pre_impute_pattern():
     rebuilt[ds.valid_indices] = 1.0
     assert np.array_equal(ds.row_mask, rebuilt), 'row_mask != valid_indices indicator'
 
-    # A forward-filled row that was originally NaN is a duplicate of its predecessor;
-    # the mask must mark it missing even though the values are now finite.
+    # Forward-filled rows are finite but must still be marked missing.
     assert not np.isnan(ds.data_x).any(), 'data_x still holds NaN after impute'
     n_missing = int((ds.row_mask == 0).sum())
     assert n_missing > 0, 'Chrismas should have missing rows; mask says none'
@@ -128,7 +114,7 @@ if __name__ == '__main__':
         print(f'SKIP: {LIMONY_ROOT} not found')
         sys.exit(0)
     test_batch_carries_mask()
-    test_route_b_anchors_on_observed_row()
+    test_windows_anchor_on_observed_row()
     test_row_mask_is_the_pre_impute_pattern()
     test_mask_is_identical_across_impute_arms()
     test_observed_rows_survive_imputation_untouched()

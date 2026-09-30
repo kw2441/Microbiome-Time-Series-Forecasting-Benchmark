@@ -19,11 +19,9 @@ class Model(nn.Module):
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
-        # Steps to forecast: out to the furthest target offset under --zs_align_targets
-        # (exp/_zs_align.py), else pred_len.
+        # Forecast length: furthest target offset under --zs_align_targets, else pred_len.
         self.horizon = getattr(configs, 'zs_horizon', None) or configs.pred_len
-        # Chronos derives its observation mask from isnan(context), so under
-        # --impute none we hand it the unfilled window and let it mask internally.
+        # Under --impute none, pass NaN through; Chronos masks it internally.
         self.keep_nan = getattr(configs, 'impute', '') == 'none'
 
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):

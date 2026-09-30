@@ -1,17 +1,7 @@
-r"""
-Visualize the most and least abundant OTU features from an evaluation directory.
+r"""Plot the most and least abundant features of an evaluation directory against
+the full ground-truth trajectory.
 
-For each selected feature, predictions are overlaid on the complete ground-truth
-trajectory.  The first predicted step of every window (across train, val, and test)
-is connected into one continuous line, coloured by split (green/orange/red) using
-LineCollection segments.  The last test window additionally shows all pred_len steps.
-
-Usage:
-    python visualize_feature_abundance.py <eval_dir>
-
-Example:
-    python visualize_feature_abundance.py \
-        storage/results/EastSound/CRU/CRU_EastSound_RelAbund_revin1/36_3/best_d_model256/iter0/eval_2026_0518_1546
+Usage: python visualize_feature_abundance.py <eval_dir>
 """
 
 import argparse
@@ -27,9 +17,7 @@ import numpy as np
 import pandas as pd
 
 
-# ---------------------------------------------------------------------------
 # Helpers
-# ---------------------------------------------------------------------------
 
 def resolve_eval_dir(eval_dir: str) -> str:
     """Return absolute path; try relative to script dir if not absolute."""
@@ -45,10 +33,7 @@ def resolve_eval_dir(eval_dir: str) -> str:
 
 
 def derive_output_stem(eval_dir: str) -> str:
-    """
-    Build a descriptive stem from the path structure:
-    .../storage/results/{dataset}/{model}/{model_id}/{seq_pred}/{hyperparam}/{iter}/{eval_ts}/
-    """
+    """Output file stem from .../{dataset}/{model}/{model_id}/{seq_pred}/{hyperparam}/{iter}/{eval_ts}/."""
     remaining = os.path.normpath(eval_dir)
     segments = remaining.split(os.sep)
     try:
@@ -101,8 +86,7 @@ def load_feature_names(csv_path: str, n_features: int) -> list:
 
 
 def _smooth_1d(values: np.ndarray, factor: int) -> np.ndarray:
-    """Causal moving-average smooth along axis 0 (time).
-    Matches smooth() in MC-prediction/load_data.py (scipy lfilter)."""
+    """Causal moving average along time (as MC-prediction/load_data.py smooth())."""
     from scipy.signal import lfilter
     if factor <= 1:
         return values
@@ -138,20 +122,10 @@ def _load_raw_gt(
     n_features: int,
     smoothing_factor: int = 0,
 ) -> tuple[np.ndarray, list] | None:
-    """
-    Load the complete feature matrix from the raw dataset CSV, optionally smooth it,
-    then simplex-project it.  Rows where all features are NaN are dropped to match
-    each dataset class's preprocessing (e.g. SPOT dropna(how='all')).
+    """Full ground truth from the raw CSV, smoothed and simplex-projected, with
+    all-NaN rows dropped and rows ordered as in each dataset class.
 
-    Returns (raw_gt, timestamps) where:
-        raw_gt     — (T_valid, n_features) float32 array
-        timestamps — list of datetime objects aligned with raw_gt rows, or [] if unavailable
-    Returns None on failure.
-
-    Row ordering matches the dataset class:
-      • Main CSV has a timestamp column → sort by it, drop all-NaN rows.
-      • Companion metadata.csv exists   → reindex by sorted metadata dates, drop all-NaN rows.
-      • Transposed CSV (Limony-style)   → columns are dates; no row filtering needed.
+    Returns (raw_gt, timestamps), or None on failure.
     """
     _NON_FEATURE_COLS = {
         "collection_timestamp", "date", "TimepointDate",
@@ -168,8 +142,7 @@ def _load_raw_gt(
             except Exception:
                 ts = []
         else:
-            # Read without index_col so no feature column is silently consumed as the row index.
-            # (e.g. EastSound has Alphaproteobacteria as column 0, not a date/index.)
+            # No index_col, so no feature column becomes the index.
             df = pd.read_csv(csv_path)
 
             # Sort rows chronologically and capture timestamps before dropping the date col
@@ -182,8 +155,7 @@ def _load_raw_gt(
                 df = df.drop(columns=[_ts_col_main])
                 print(f"  [info] _load_raw_gt: rows sorted by '{_ts_col_main}' in main CSV")
             else:
-                # Check if the first column is unnamed and date-parseable (e.g. SPOT where
-                # the date column has no header and appears as 'Unnamed: 0').
+                # First column may be an unnamed date column (SPOT's 'Unnamed: 0').
                 _first_col = df.columns[0]
                 if str(_first_col).startswith('Unnamed') or _first_col == '':
                     try:
@@ -203,8 +175,7 @@ def _load_raw_gt(
                     if _ts_col is not None:
                         _meta = pd.read_csv(_meta_path, index_col=0, parse_dates=[_ts_col])
                         _meta = _meta.sort_values(_ts_col)
-                        # If the first column of the abundance CSV is non-numeric (e.g. sample IDs),
-                        # use it as the row index so reindex aligns with metadata.index correctly.
+                        # A non-numeric first column (sample IDs) becomes the index.
                         _first = df.columns[0]
                         if df[_first].dtype == object:
                             df = df.set_index(_first)
@@ -248,25 +219,16 @@ def _load_raw_gt(
         return None
 
 
-# ---------------------------------------------------------------------------
 # Main
-# ---------------------------------------------------------------------------
 
 def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
-    """
-    Generate the feature-abundance visualization PDF for a given eval_dir.
-    Can be called programmatically (e.g. from exp_main.py) or via main().
-
-    smoothing_factor: if provided, overrides the value in configs.yaml.
-    """
+    """Write the feature-abundance PDF for an eval_dir; smoothing_factor overrides configs.yaml."""
     eval_dir = resolve_eval_dir(eval_dir)
     if not os.path.isdir(eval_dir):
         print(f"ERROR: eval_dir not found: {eval_dir}", file=sys.stderr)
         sys.exit(1)
 
-    # ------------------------------------------------------------------
     # Load arrays
-    # ------------------------------------------------------------------
     def load(name):
         path = os.path.join(eval_dir, name)
         if not os.path.exists(path):
@@ -301,8 +263,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
     mask_val    = try_load("input_x_mask_val.npy")
 
     n_samples, n_features = input_x.shape[0], input_x.shape[2]
-    # seq_len / pred_len are resolved from configs.yaml below (after run_cfg loads).
-    # Array shapes reflect padded patch dims for patch-based collates, not config values.
+    # seq_len/pred_len come from configs.yaml; array shapes can be patch-padded.
 
     # Test sample IDs
     sample_id_arr = try_load("input_sample_ID.npy")
@@ -314,16 +275,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
     if pred_val is not None and ids_val is None:
         ids_val = np.arange(len(pred_val))
 
-    # ------------------------------------------------------------------
-    # Actual window length per test sample (from mask)
-    #
-    # For patch-based collate functions (e.g. collate_fn_patch / tPatchGNN),
-    # the saved mask interleaves real observations with per-patch padding:
-    # each patch block contains its observations first, then zeros.  The last
-    # non-zero row is therefore further right than the actual observation count.
-    # Summing all non-zero rows gives the true count for both dense and patched
-    # layouts and maps sid + actual_obs to the correct first-prediction row.
-    # ------------------------------------------------------------------
+    # Observations per test window: count non-zero mask rows (works for patched layouts).
     if input_x_mask is not None:
         row_has_obs = (input_x_mask.max(axis=-1) > 0)   # (N_test, padded_seq_len)
         n_wins_test = [int(row_has_obs[s].sum()) if row_has_obs[s].any() else seq_len
@@ -331,9 +283,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
     else:
         n_wins_test = [seq_len] * n_samples
 
-    # For train/val, derive actual observation count from mask when available
-    # (same row_has_obs.sum() approach as test).  Falls back to seq_len when
-    # input_x_mask_{train,val}.npy are absent (older runs without save_split_arrays).
+    # Same count for train/val when their masks were saved, else seq_len.
     def _n_wins_from_mask(mask, n_split):
         if mask is not None:
             rho = mask.max(axis=-1) > 0
@@ -343,13 +293,10 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
     n_wins_train = _n_wins_from_mask(mask_train, len(pred_train) if pred_train is not None else 0)
     n_wins_val   = _n_wins_from_mask(mask_val,   len(pred_val)   if pred_val   is not None else 0)
 
-    # ------------------------------------------------------------------
-    # Run config + feature names + timestamps
-    # ------------------------------------------------------------------
+    # Run config, feature names and timestamps
     run_cfg      = _load_run_cfg(eval_dir)
 
-    # True seq_len / pred_len from configs (array dims are padded for patch-based collates:
-    # input_x.shape[1] = n_patch × patch_len_max_irr, not seq_len).
+    # seq_len/pred_len from configs; array dims are patch-padded.
     seq_len  = int(run_cfg.get('seq_len',  input_x.shape[1]))
     pred_len = int(run_cfg.get('pred_len', input_y.shape[1]))
     dataset_name = run_cfg.get("dataset_name", "")
@@ -364,7 +311,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
     csv_path     = os.path.join(_csv_root, _csv_name) if _csv_root and _csv_name else None
     if csv_path and not os.path.isfile(csv_path):
         csv_path = None
-    # Fallback: for MC_Microbiome the dataset class hardcodes abundances.csv in dataset_root_path
+    # MC_Microbiome reads abundances.csv from dataset_root_path.
     if csv_path is None and _csv_root and dataset_name == "MC_Microbiome":
         _fallback = os.path.join(_csv_root, "abundances.csv")
         if os.path.isfile(_fallback):
@@ -410,10 +357,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
         print("  [warn] Dataset CSV not found; using numeric feature indices.")
         feature_names = [str(i) for i in range(n_features)]
 
-    # ------------------------------------------------------------------
-    # Full ground truth from raw CSV (simplex-projected)
-    # Falls back to test-window reconstruction when CSV not available.
-    # ------------------------------------------------------------------
+    # Full ground truth from the raw CSV, else rebuilt from the test windows
     raw_gt = None
     if csv_path:
         _gt_result = _load_raw_gt(csv_path, n_features, smoothing_factor)
@@ -428,9 +372,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
                       f"{timestamps[0].date() if hasattr(timestamps[0], 'date') else timestamps[0]} "
                       f"… {timestamps[-1].date() if hasattr(timestamps[-1], 'date') else timestamps[-1]}")
 
-    # ------------------------------------------------------------------
-    # Identify most/least abundant features (use raw_gt if available)
-    # ------------------------------------------------------------------
+    # Identify most/least abundant features
     print("\n=== Identifying features ===")
     if raw_gt is not None:
         feature_means = raw_gt.mean(axis=0)
@@ -449,15 +391,11 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
     print(f"  Most     abundant — OTU: {most_name:>12s}  index: {most_idx:3d}  mean: {feature_means[most_idx]:.6f}")
     print(f"  Highest variance  — OTU: {variance_name:>12s}  index: {variance_idx:3d}  var:  {feature_vars[variance_idx]:.6f}")
 
-    # ------------------------------------------------------------------
     # Build output name and paths
-    # ------------------------------------------------------------------
     output_stem = derive_output_stem(eval_dir)
     out_pdf = os.path.join(eval_dir, output_stem + ".pdf")
 
-    # ------------------------------------------------------------------
     # Plot
-    # ------------------------------------------------------------------
     print("\n=== Creating figure ===")
 
     OBS_COLOR   = "#1f77b4"   # blue   — ground truth
@@ -498,10 +436,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
 
     for ax, (feat_idx, feat_name, feat_stat, label, stat_label) in zip(axes, feature_pairs):
 
-        # --------------------------------------------------------------
-        # Ground truth: full trajectory from raw CSV (preferred) or
-        # first-sample-wins reconstruction from test input_x / input_y.
-        # --------------------------------------------------------------
+        # Ground truth: raw CSV trajectory, else rebuilt from test input_x / input_y.
         if raw_gt is not None:
             gt_row_idx = list(range(len(raw_gt)))
             gt_vals    = raw_gt[:, feat_idx]
@@ -539,14 +474,8 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
             marker="o", markersize=3, markeredgewidth=0, zorder=2,
         )
 
-        # --------------------------------------------------------------
-        # Predictions:
-        #   • Collect the first predicted step from every window across
-        #     all splits (train / val / test except the last test window),
-        #     sort globally by time, and draw as one continuous line
-        #     coloured by split using LineCollection segments.
-        #   • For the last test window only, plot all pred_len steps.
-        # --------------------------------------------------------------
+        # Predictions: every window's first step as one line coloured by split, plus
+        # all pred_len steps of the last test window.
         from matplotlib.collections import LineCollection
 
         splits = [
@@ -577,9 +506,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
         # Sort all collected points by time index
         all_first_pts.sort(key=lambda p: p[0])
 
-        # Deduplicate: multiple windows can share the same first-prediction row
-        # (e.g. when a data gap causes consecutive windows to all predict at the
-        # same observation).  Average the predicted values so only one dot appears.
+        # Average windows that share a first-prediction row.
         if all_first_pts:
             from collections import defaultdict
             _grp: dict = defaultdict(list)
@@ -607,9 +534,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
             ys_all = [p[1] for p in all_first_pts]
             colors_all = [p[2] for p in all_first_pts]
 
-            # Build segments between consecutive points, coloured by the
-            # earlier point's split colour.
-            # LineCollection needs numeric x-values; convert Timestamps if needed.
+            # Segments coloured by the earlier point's split; x must be numeric.
             xs_num = mdates.date2num(xs_all) if hasattr(xs_all[0], 'year') else xs_all
             segments = [
                 [(xs_num[i], ys_all[i]), (xs_num[i + 1], ys_all[i + 1])]
@@ -630,8 +555,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
                 c=colors_all, s=6, zorder=3, linewidths=0,
             )
 
-        # Full pred_len forecast for the last test window
-        # Limit to real (non-padded) steps using input_y_mask if available.
+        # Full forecast for the last test window (real steps only).
         if last_test_pred is not None:
             sid, n_in, last_vals = last_test_pred
             s_last = n_samples - 1
@@ -672,9 +596,7 @@ def visualize(eval_dir: str, smoothing_factor: int | None = None) -> None:
     if timestamps is not None:
         locator = mdates.AutoDateLocator(minticks=4, maxticks=10)
         axes[-1].xaxis.set_major_locator(locator)
-        # ConciseDateFormatter auto-selects year / month / day labels based on span,
-        # avoiding the "%b %d" problem where all year-boundary ticks show "Jan 01"
-        # with no year information on multi-year datasets (e.g. SPOT 2005-2018).
+        # ConciseDateFormatter shows years on multi-year axes.
         axes[-1].xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
         fig.autofmt_xdate(rotation=30, ha="right")
 

@@ -33,19 +33,15 @@ class Model(nn.Module):
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
-        # Moirai-2 expects NaN gaps: it fills them with CausalMeanImputation (its
-        # pretraining imputation) and reads past_observed_target = ~isnan as an input
-        # feature. Under --impute none we stop pre-filling and let _context do that.
+        # Under --impute none, pass NaN through; _context imputes it.
         self.keep_nan = getattr(configs, 'impute', '') == 'none'
         self.impute = CausalMeanImputation()
 
     def _context(self, x):
-        """(n, L) numpy windows with NaN gaps -> Moirai2Forecast.forward inputs.
+        """(n, L) windows with NaN gaps -> Moirai2Forecast.forward inputs.
 
-        Mirrors Moirai2Forecast.predict() except for the imputation. predict()
-        reshapes each series to (L, 1), but uni2ts's CausalMeanImputation reads a
-        2-D array as (dim, L); on (L, 1) it sets every gap to 0 (in place) and never
-        computes the causal mean. Imputing each 1-D series takes the intended path.
+        Imputes each 1-D series itself: predict() passes (L, 1), which uni2ts's
+        CausalMeanImputation misreads, zero-filling every gap.
         """
         observed = ~np.isnan(x)
         values = np.stack([s if o.all() else self.impute(s.copy())

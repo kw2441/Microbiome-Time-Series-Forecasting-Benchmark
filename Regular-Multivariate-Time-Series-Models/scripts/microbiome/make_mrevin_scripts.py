@@ -1,27 +1,9 @@
 #!/usr/bin/env python3
-"""Derive the _mrevin1 (mask-aware RevIN) script matrix from the _revin1 scripts.
+"""Derive the _mrevin1 (mask-aware RevIN) scripts from the _ffill_revin1 ones.
 
-Usage:
-    python scripts/microbiome/make_mrevin_scripts.py [--dry-run]
-
-Each new script is a verbatim copy of the `*_ffill_revin1.sh` it came from, with
-only the variant markers rewritten and `--mask_revin 1` inserted. Copying rather
-than re-deriving is deliberate: every seq_len sweep, --enc_in, --freq, loss, SBATCH
-block and --itr then provably matches the arm it will be compared against.
-
-Why one arm per panel instead of ffill/zfill:
-    Under --mask_revin the window statistics come from observed rows only and the
-    unobserved rows are re-zeroed, so the --impute fill value never reaches the
-    model -- the encoder input, the decoder input and the outputs are bitwise
-    identical across fills (tests/test_fill_invariance.py). MC_prediction used to
-    be the exception because its graphical-lasso adjacency is learned outside
-    RevIN, but _mc_graph_series now blanks the imputed rows under --mask_revin, so
-    its adjacency is fill-independent too. Hence a single fill-agnostic arm, and
-    `--impute` is left in place only because the loader still requires a dense
-    window (NaN * 0 == NaN).
-
-Zero-shot models are skipped: exp_zero_shot_forecasting.py applies no RevIN at
-all, so --mask_revin is meaningless for them (and run.py rejects it there).
+Usage: python scripts/microbiome/make_mrevin_scripts.py [--dry-run]
+Each script copies its source with the variant markers rewritten, --impute dropped
+and --mask_revin 1 added. Zero-shot scripts are skipped (no RevIN).
 """
 import argparse
 import os
@@ -38,12 +20,7 @@ NEW_TOKEN = '_mrevin1'
 # exp_zero_shot_forecasting.py has no RevIN; run.py rejects --mask_revin for it.
 ZERO_SHOT = ('Chronos2', 'Moirai', 'TiRex', 'TimesFM')
 
-# --impute is dropped from the generated scripts: under --mask_revin the window
-# statistics come from observed rows only and the unobserved rows are re-zeroed, so
-# the fill value cannot influence the result. Dropping the flag falls back to run.py's
-# default (forward_fill), which still gives the loader the dense window it requires
-# (NaN * 0 == NaN would poison the masked reduction), so behaviour is unchanged --
-# the flag simply no longer implies a choice that matters.
+# --impute is dropped: the fill never reaches the model under --mask_revin.
 
 
 def is_zero_shot(name: str) -> bool:
@@ -68,8 +45,7 @@ def convert(text: str, src_name: str) -> str:
     if n != 1:
         raise ValueError(f'{src_name}: expected exactly 1 --revin line, patched {n}')
 
-    # Drop --impute. Deleting the whole line is safe because it is always a middle
-    # argument ending in a continuation, so the surrounding splices still join up.
+    # Drop the --impute line; it is always a middle, continued argument.
     ipat = re.compile(r'^[ \t]*--impute [A-Za-z_]+ \\\n', re.M)
     out, n_imp = ipat.subn('', out)
     if n_imp != 1:
@@ -80,11 +56,7 @@ def convert(text: str, src_name: str) -> str:
 
 
 def _flags(script_text: str) -> list:
-    """Flags reachable by the interpreter, after backslash splicing and comments.
-
-    Guards the failure mode that `bash -n` misses: a comment line spliced onto a
-    continued line silently truncates the command.
-    """
+    """Flags the interpreter sees after joining continuations and dropping comments."""
     spliced = script_text.replace('\\\n', ' ')
     out = []
     for line in spliced.splitlines():

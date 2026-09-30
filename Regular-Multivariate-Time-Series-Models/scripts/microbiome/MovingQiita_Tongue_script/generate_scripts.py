@@ -5,9 +5,7 @@ import os
 
 import os
 
-# Site paths come from the environment so the code is not tied to one cluster.
-#   BENCHMARK_ROOT -- directory containing Regular-Multivariate-Time-Series-Models/ and Irregular-Multivariate-Time-Series-Models/
-#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+# Site paths: BENCHMARK_ROOT (repo root) and DATA_ROOT (datasets).
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.abspath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), *[".."] * 4)))
 _DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
@@ -18,8 +16,7 @@ WORK_DIR = os.path.join(_BENCHMARK_ROOT, "Regular-Multivariate-Time-Series-Model
 DATA_ROOT = os.path.join(
     _DATA_ROOT, "moving_qiita/split_by_host_site_relative_abundance/padded")
 
-# (short_name, csv_filename, NaN feature count)
-# Masked feature count = 2 * NaN feature count
+# (short_name, csv_filename, NaN feature count); masked count = 2 x NaN count
 DATASETS = [
     ("F4_Tongue", "F4_Tongue_otu_table_padded.csv", 293),
     ("M3_Tongue", "M3_Tongue_otu_table_padded.csv", 394),

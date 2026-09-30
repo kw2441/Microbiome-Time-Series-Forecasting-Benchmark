@@ -113,10 +113,7 @@ class Model(nn.Module):
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
         x_raw = x_enc.clone().detach()
 
-        # De-stationary factors are conditioned on the encoder window's own
-        # statistics. Normalisation itself belongs to the experiment loop's
-        # canonical RevIN (--revin), so this only reads the stats — it does not
-        # rescale x_enc, and there is no matching de-normalisation here.
+        # De-stationary factors only; normalisation is done by the experiment-level RevIN.
         mean_enc = x_enc.mean(dim=1, keepdim=True).detach()
         std_enc = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5).detach()
 

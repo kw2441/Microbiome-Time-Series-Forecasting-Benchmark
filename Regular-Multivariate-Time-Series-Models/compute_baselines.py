@@ -1,28 +1,10 @@
-"""
-Compute LastValueForecast and MeanForecast baselines for every unique
-(dataset_name, seq_len, pred_len) found under storage/, and write results
-in the standard TSLib storage format so that create_dataset_figures.py
-picks them up alongside neural model results.
+"""LastValueForecast and MeanForecast baselines for every (dataset, seq_len, pred_len)
+under storage/, written in the TSLib storage format.
 
-Output layout (mirrors TSLib model runs):
-  storage/long_term_forecast_{baseline}_{dataset}_{seq}_{pred}_Baselines/
-      iter0/
-          metrics.json
-          pred.npy
-          true.npy
-          input.npy
+Metrics match PyOmniTS's compute_baselines.py: padded and forward-filled target
+steps are excluded.
 
-Metric computation matches PyOmniTS's compute_baselines.py exactly:
-- Only valid (non-padded) target time steps are included.
-- Forward-filled steps are detected via _fwd_fill_mask() on true.npy
-  (all features identical to the previous step → forward-filled).
-- MAE / MSE use sum-over-valid / count-of-valid (element-wise mask).
-- BrayCurtis / CosineSimilarity are computed per time step; padded steps
-  become NaN (zero denominator after masking) and are excluded by nanmean.
-- Pearson uses only elements at valid time steps.
-
-Usage:
-    python compute_baselines.py [--storage-dir PATH]
+Usage: python compute_baselines.py [--storage-dir PATH]
 """
 
 import argparse
@@ -38,9 +20,7 @@ from utils.simplex import simplex_project_np
 sys.path.insert(0, str(Path(__file__).parent))
 
 
-# ---------------------------------------------------------------------------
-# Known model names (used to parse storage folder names)
-# ---------------------------------------------------------------------------
+# Known model names (for parsing storage folder names)
 
 KNOWN_MODELS = [
     'Nonstationary_Transformer',
@@ -55,17 +35,10 @@ KNOWN_MODELS = [
 _SKIP_MODELS = {'MeanForecast', 'LastValueForecast'}
 
 
-# ---------------------------------------------------------------------------
 # Forward-fill mask
-# ---------------------------------------------------------------------------
 
 def _fwd_fill_mask(arr, prev_last=None):
-    """
-    Return boolean mask (n_samples, T) where True = observed step.
-
-    A step is considered forward-filled when ALL feature values are
-    identical to the previous step.
-    """
+    """Boolean (n_samples, T) mask, True = observed; a step equal to the previous one is forward-filled."""
     n_samples, T, _ = arr.shape
     mask = np.ones((n_samples, T), dtype=bool)
     if prev_last is not None:
@@ -74,20 +47,10 @@ def _fwd_fill_mask(arr, prev_last=None):
     return mask
 
 
-# ---------------------------------------------------------------------------
-# Masked metric computation — mirrors PyOmniTS utils/metrics.py exactly
-# ---------------------------------------------------------------------------
+# Masked metrics (as PyOmniTS utils/metrics.py)
 
 def _compute_masked_metrics(pred, true, tru_mask_2d):
-    """
-    Compute metrics on valid (non-padded) target time steps only.
-
-    pred / true    : (N, pred_len, F)
-    tru_mask_2d    : (N, pred_len) bool — True = observed (valid) step
-
-    Metric semantics match PyOmniTS metric(pred, y, y_mask) where
-    y_mask is broadcast from the per-step boolean mask to (N, T, F) float.
-    """
+    """Metrics over valid target steps only; pred/true (N, pred_len, F), mask (N, pred_len)."""
     N, T, F = pred.shape
     # Expand to (N, T, F) float mask, matching PyOmniTS's y_mask shape
     mask = tru_mask_2d[:, :, np.newaxis].astype(float)   # broadcasts over F
@@ -110,8 +73,7 @@ def _compute_masked_metrics(pred, true, tru_mask_2d):
     bc_vals = np.where(valid_bc,
                        numerator / np.where(valid_bc, denominator, 1.0),
                        np.nan)
-    # Explicitly NaN out padded steps (denominator may be non-zero if prediction
-    # is non-zero while true is 0 at a padded step — safeguard)
+    # NaN out padded steps explicitly.
     bc_vals[~tru_mask_2d] = np.nan
     bray_curtis = float(np.nanmean(bc_vals))
 
@@ -143,9 +105,7 @@ def _compute_masked_metrics(pred, true, tru_mask_2d):
     }
 
 
-# ---------------------------------------------------------------------------
-# Baseline prediction functions
-# ---------------------------------------------------------------------------
+# Baseline predictions
 
 def _mean_forecast(input_arr, inp_mask, pred_shape):
     """Mean over observed input steps, projected onto the simplex."""
@@ -170,9 +130,7 @@ def _last_value_forecast(input_arr, inp_mask, pred_shape):
     return np.broadcast_to(last_val[:, np.newaxis, :], pred_shape).copy()
 
 
-# ---------------------------------------------------------------------------
 # Dataset name helpers
-# ---------------------------------------------------------------------------
 
 _VARIANT_SUFFIXES = ('_norm1', '_softmax1', '_divmean1')
 
@@ -180,12 +138,7 @@ _VARIANT_SUFFIXES = ('_norm1', '_softmax1', '_divmean1')
 def _base_dataset_name(name: str) -> str:
     """Strip mode suffixes (_norm1, _softmax1, _divmean1) from a dataset name.
 
-    TSLib _norm1 datasets store z-score+NaN→0 values in input.npy (RevIN is
-    applied before saving batch_x) while true.npy is always original-scale.
-    Computing baselines from a z-score input then projecting onto the simplex
-    produces nonsensical results (BrayCurtis > 1).  To match PyOmniTS, we
-    compute baselines once per BASE dataset name and write results under that
-    name; create_dataset_figures.py propagates to variant rows.
+    Their input.npy is RevIN-normalised, so baselines are computed on the base name.
     """
     for suffix in _VARIANT_SUFFIXES:
         if name.endswith(suffix):
@@ -197,15 +150,10 @@ def _is_variant_dataset(name: str) -> bool:
     return any(name.endswith(s) for s in _VARIANT_SUFFIXES)
 
 
-# ---------------------------------------------------------------------------
 # Folder name parsing
-# ---------------------------------------------------------------------------
 
 def _parse_folder(folder_name):
-    """
-    Parse a TSLib storage folder name.
-    Returns (model_name, dataset_name, seq_len, pred_len) or None.
-    """
+    """Parse a TSLib storage folder name into (model, dataset, seq_len, pred_len), or None."""
     if folder_name.startswith('long_term_forecast_'):
         remaining = folder_name[len('long_term_forecast_'):]
     elif folder_name.startswith('zero_shot_forecast_'):
@@ -230,9 +178,7 @@ def _parse_folder(folder_name):
     return model_name, m.group(1), int(m.group(2)), int(m.group(3))
 
 
-# ---------------------------------------------------------------------------
 # Core
-# ---------------------------------------------------------------------------
 
 def compute_and_save_baselines(storage_dir: Path):
     seen = set()  # (base_dataset_name, seq_len, pred_len) already processed
@@ -249,11 +195,7 @@ def compute_and_save_baselines(storage_dir: Path):
         if model_name in _SKIP_MODELS:
             continue
 
-        # Skip variant datasets (_norm1, _softmax1, _divmean1).
-        # Their input.npy is z-score + NaN→0 (RevIN was applied before saving),
-        # which breaks simplex projection and _fwd_fill_mask.  Baselines are
-        # computed once on the base dataset's original-scale input and the
-        # result is identical because true.npy is the same across all variants.
+        # Skip variant datasets; their baselines equal the base dataset's (same true.npy).
         if _is_variant_dataset(dataset_name):
             continue
 
@@ -319,9 +261,7 @@ def compute_and_save_baselines(storage_dir: Path):
             print(f"    → {out_iter}")
 
 
-# ---------------------------------------------------------------------------
 # CLI
-# ---------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(

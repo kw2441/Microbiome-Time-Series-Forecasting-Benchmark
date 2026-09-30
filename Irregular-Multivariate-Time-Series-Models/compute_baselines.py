@@ -1,31 +1,10 @@
-"""
-Compute the LastValueForecast, MeanForecast and SeasonalNaive baselines for
-every unique (dataset_name, seq_pred) found under storage/results, and write
-the results in the standard eval-directory format accepted by
-visualize_feature_abundance.py.
+"""LastValueForecast, MeanForecast and SeasonalNaive baselines for every
+(dataset_name, seq_pred) under storage/results.
 
-Output layout (mirrors V2 model runs — includes hyperparam_folder level):
-  storage/results/{top_dataset}/{baseline_name}/
-      {baseline_name}_{dataset_name}/{seq_pred}/best_baseline/iter0/
-          configs.yaml          ← copied/adapted from source run
-          eval_loss_bray_curtis_softmax0_simplexproj1_{eval_ts}/
-              input_x.npy
-              input_y.npy
-              input_x_mask.npy  (if present in source)
-              input_y_mask.npy  (if present in source)
-              input_sample_ID.npy (if present in source)
-              output_pred.npy   ← baseline prediction
-              metric.json       ← computed metrics
+Results go to storage/results/{top_dataset}/{baseline}/{baseline}_{dataset}/{seq_pred}/
+best_baseline/iter0/, which analyze_results.py picks up with best_only=True.
 
-The hyperparam_folder is named 'best_baseline' so that analyze_results.py
-with best_only=True will include baseline results alongside model results.
-
-Usage:
-    python compute_baselines.py [--results-dir <path>] [--datasets <d1 d2 ...>]
-
-Defaults:
-    --results-dir  storage/results  (relative to this script)
-    --datasets     EastSound Limony SPOT moving_tongue
+Usage: python compute_baselines.py [--results-dir PATH] [--datasets d1 d2 ...]
 """
 
 import argparse
@@ -44,14 +23,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 from utils.metrics import metric as compute_metrics
 from utils.tools import simplex_project_np
 
-# Eval folder tag — must match _EVAL_TAG_RE in analyze_results.py so baselines
-# appear alongside neural models trained with BrayCurtis loss.
+# Must match _EVAL_TAG_RE in analyze_results.py.
 _EVAL_TAG = 'eval_loss_bray_curtis_softmax0_simplexproj1'
 
 
-# ---------------------------------------------------------------------------
 # Baseline computations
-# ---------------------------------------------------------------------------
 
 def _mean_forecast(input_x, x_mask, pred_shape):
     """Return MeanForecast prediction array of shape pred_shape."""
@@ -90,23 +66,9 @@ def _last_value_forecast(input_x, x_mask, pred_shape):
     return np.broadcast_to(last_val[:, np.newaxis, :], pred_shape).copy()
 
 
-# Seasonal period m per dataset family, in DAYS of wall-clock time.
-#
-# A family maps either to a single period, or to a {seq_len: period} dict when
-# the cycle to test depends on how much context the window holds.  The cadences
-# below were measured on the raw CSVs and set what is resolvable at all:
-#
-#   family         cadence (median gap)              period(s)
-#   EastSound      4 h, near-regular (128 obs/21 d)  1 d   (diurnal)
-#   SPOT           31 d, monthly on the 1st          365.25 d (annual)
-#   Limony         irregular: median 7 d, mean 15 d  per seq_len, below
-#   moving_tongue  24 h daily with gaps              per seq_len, below
-#
-# For Limony and moving_tongue the period follows the window length, so the lag
-# is always resolvable inside the context the models actually see: a 30-day
-# window is tested for a monthly cycle, a 360-day window for an annual one.  The
-# 180-day entry tests a half-year cycle, which has no mechanism behind it -- it
-# is reported for completeness and expected to be the weak one.
+# Seasonal period m per dataset family, in days: a single period, or {seq_len: period}
+# when the cycle depends on the window. EastSound diurnal, SPOT annual; Limony and
+# moving_tongue follow the window length so the lag lies inside the context.
 _DAY = 1.0
 _SEASONAL_PERIOD_DAYS = {
     "EastSound":     _DAY,
@@ -125,41 +87,11 @@ def _seasonal_period_days(top_dataset: str, seq_len: int) -> float | None:
 
 
 def _seasonal_naive_forecast(input_x, x_mask, pred_shape, ctx=None):
-    """
-    Canonical SeasonalNaive: every forecast repeats the observation one seasonal
-    period back, tiling that cycle forward when the horizon runs past it.
+    """SeasonalNaive in wall-clock time: y_hat(t) is the input observation nearest
+    tau = t - c*m, with c the smallest positive integer putting tau at or before the origin.
 
-    On a regular grid this is the textbook
-
-        y_hat[T+h] = y[T + h - m*(floor((h-1)/m) + 1)],   h = 1 .. pred_len
-
-    Here the series is irregular, so the same rule is applied in wall-clock time
-    rather than in observation counts.  For a target at time t, with the forecast
-    origin at the last input observation:
-
-        c    = smallest positive integer with t - c*m <= origin
-        tau  = t - c*m
-        y_hat(t) = the input-window observation whose timestamp is nearest tau
-
-    The `c` here is exactly the floor((h-1)/m) + 1 of the grid formula: it is what
-    keeps the lookup at or before the origin, so the forecast never reads a value
-    it is supposed to be predicting.  Lookups are confined to the input window, so
-    this stays a legitimate baseline -- nothing outside the models' context is
-    used.
-
-    ctx carries the metadata needed to rebuild the window timestamps -- `family`,
-    `root_path`, `file_name`, `seq_len` -- plus an optional `stats` dict.  All of
-    that is resolved inside this function, so the other baselines and the shared
-    `pred_fn(input_x, x_mask, pred_shape)` calling convention are untouched.
-
-    With no period defined for the family/seq_len, or when the reconstruction
-    fails to line up with the collated arrays, every sample degenerates to m = 1
-    (plain naive, i.e. the LastValueForecast prediction) rather than guessing.
-
-    Because the grid is irregular, tau rarely lands exactly on an observation.
-    The absolute match error |tau - t_nearest| is recorded in ctx['stats'] --
-    a large median error means the requested cycle is not resolvable at that
-    dataset's cadence and the number should not be read as seasonal.
+    Falls back to m = 1 (LastValue) when no period is defined or the window
+    timestamps can't be rebuilt; match errors are recorded in ctx['stats'].
     """
     n_samples, seq_len, n_features = input_x.shape
     pred_len = pred_shape[1]
@@ -213,15 +145,13 @@ def _seasonal_naive_forecast(input_x, x_mask, pred_shape, ctx=None):
 
         t_obs = x_time[i][obs_idx]
         origin = t_obs[-1]
-        # c = ceil((t - origin) / m), at least 1 -- the irregular-grid analogue
-        # of floor((h-1)/m) + 1.
+        # c = ceil((t - origin) / m), at least 1.
         c = np.maximum(np.ceil((y_time[i] - origin) / m_days), 1.0)
         tau = y_time[i] - c * m_days
 
         nearest = np.abs(t_obs[None, :] - tau[:, None]).argmin(axis=1)
         match_err.extend(np.abs(t_obs[nearest] - tau).tolist())
-        # tau outside the window's observed range means the requested lag is not
-        # covered by the context at all and the lookup clamps to an endpoint.
+        # A tau outside the window clamps to an endpoint.
         n_clamped += int(((tau < t_obs[0]) | (tau > origin)).sum())
         n_targets += len(tau)
         pred[i] = input_x[i, obs_idx[nearest], :]
@@ -248,17 +178,8 @@ BASELINES = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Window timestamps
-#
-# The collated arrays carry only x_mark / y_mark, which each loader normalises by
-# a per-window L_TOTAL_td that is not recoverable from the saved arrays.  The
-# wall-clock SeasonalNaive needs absolute times, so the observation dates and the
-# sliding window are rebuilt here from the raw CSV, mirroring
-# data/data_provider/datasets/{family}.py.  _validate_window_times() checks the
-# reconstruction against what data_provider actually returned before any of it is
-# used, so drift between the two shows up as a warning rather than wrong numbers.
-# ---------------------------------------------------------------------------
+# Window timestamps, rebuilt from the raw CSV (the saved marks are per-window
+# normalised) and validated against the collated arrays.
 
 # family -> (date column ('' = first column), window unit, extra columns to drop)
 _RAW_SPEC = {
@@ -293,11 +214,8 @@ def _raw_dates(family: str, root_path: str, file_name: str):
 
 def _window_times(family: str, root_path: str, file_name: str,
                   seq_len: int, pred_len: int):
-    """
-    Rebuild the sliding window and the 80/10/10 sequential split.
-
-    Returns (x_times, y_times) for the test split as lists of float arrays in
-    days since epoch, or None when the family has no raw spec.
+    """Rebuild the sliding windows and 80/10/10 split; return test (x_times, y_times)
+    in days since epoch, or None.
     """
     import pandas as pd
 
@@ -357,12 +275,7 @@ def _validate_window_times(x_times, y_times, input_x, pred_shape, x_mask):
 
 
 def _base_dataset_name(name: str) -> str:
-    """Strip mode suffixes (_revin1/_norm1, _softmax1, …), keeping only up to _RelAbund.
-
-    Examples:
-        EastSound_RelAbund_revin1_softmax1 → EastSound_RelAbund
-        Limony_Species_RelAbund           → Limony_Species_RelAbund  (unchanged)
-    """
+    """Strip mode suffixes after _RelAbund (e.g. EastSound_RelAbund_revin1 -> EastSound_RelAbund)."""
     marker = "_RelAbund"
     idx = name.find(marker)
     if idx != -1:
@@ -370,18 +283,10 @@ def _base_dataset_name(name: str) -> str:
     return name
 
 
-# ---------------------------------------------------------------------------
 # Directory helpers
-# ---------------------------------------------------------------------------
 
 def _find_eval_folders(seq_pred_dir: Path):
-    """
-    Yield (iter_dir, eval_dir, configs_path) for every non-permuted eval
-    folder in seq_pred_dir.
-
-    V2 structure: seq_pred_dir/{hyperparam_folder}/iter{N}/eval_{ts}/
-    Prefers 'best_*' hyperparam folders; falls back to any folder.
-    """
+    """Yield (iter_dir, eval_dir, configs_path) per non-permuted eval folder, preferring 'best_*'."""
     hyperparam_dirs = sorted(
         [d for d in seq_pred_dir.iterdir() if d.is_dir()],
         key=lambda x: (0 if x.name.startswith("best_") else 1, x.name),
@@ -423,14 +328,9 @@ def _load_configs(configs_path: Path) -> dict:
 def _load_test_arrays_via_data_provider(configs_path: Path,
                                          pred_len_override: int | None = None,
                                          seq_len_override: int | None = None):
-    """
-    When input_x.npy/input_y.npy are absent (save_arrays=0), reconstruct the test
-    split from the original dataset using the stored configs.yaml.
+    """Rebuild the test split from configs.yaml when the arrays were not saved.
 
-    If pred_len_override or seq_len_override are given, they replace the stored
-    values (useful for evaluating at a different horizon or context window).
-
-    Returns (input_x, input_y, x_mask, y_mask) as numpy arrays, or None on failure.
+    Returns (input_x, input_y, x_mask, y_mask), or None on failure.
     """
     import torch
 
@@ -490,14 +390,8 @@ def _load_test_arrays_via_data_provider(configs_path: Path,
 def _required_arrays(eval_dir: Path, iter_dir: Path | None = None,
                      pred_len_override: int | None = None,
                      seq_len_override: int | None = None):
-    """
-    Load arrays needed to compute baselines.
-
-    When pred_len_override or seq_len_override is given, data_provider is always
-    used (disk arrays are skipped) so arrays reflect the requested dimensions.
-    Otherwise tries input_x.npy first; when absent (save_arrays=0), falls back
-    to loading the test split directly via data_provider.
-    Returns None if all approaches fail.
+    """Load the arrays for the baselines: saved arrays first, else data_provider
+    (always data_provider when seq_len or pred_len is overridden). None on failure.
     """
     if pred_len_override is not None or seq_len_override is not None:
         if iter_dir is not None:
@@ -536,9 +430,7 @@ def _required_arrays(eval_dir: Path, iter_dir: Path | None = None,
     return None
 
 
-# ---------------------------------------------------------------------------
 # Core processing
-# ---------------------------------------------------------------------------
 
 def _write_baseline_eval(
     *,
@@ -573,8 +465,7 @@ def _write_baseline_eval(
         print(f"  [warn] Metrics failed: {e}")
         metrics = {}
 
-    # When seq_len or pred_len is overridden, rebuild the seq_pred folder name
-    # so results are stored separately from the original run.
+    # Overridden seq_len/pred_len get their own seq_pred folder.
     out_seq_pred = seq_pred
     if pred_len_override is not None or seq_len_override is not None:
         src_cfg_tmp = _load_configs(source_iter_dir / "configs.yaml")
@@ -582,8 +473,7 @@ def _write_baseline_eval(
         out_pl = pred_len_override if pred_len_override is not None else src_cfg_tmp.get("pred_len", seq_pred.split("_")[-1])
         out_seq_pred = f"{out_sl}_{out_pl}"
 
-    # Output paths — 'best_baseline' as hyperparam_folder so analyze_results.py
-    # includes baselines when best_only=True.
+    # 'best_baseline' so analyze_results.py includes baselines with best_only=True.
     out_iter_dir = (
         results_dir
         / top_dataset
@@ -657,10 +547,7 @@ def _write_baseline_eval(
 def compute_and_save_baselines(results_dir: Path, top_datasets: list[str],
                                pred_len_override: int | None = None,
                                seq_len_override: int | None = None):
-    """
-    Main loop: scan each top_dataset directory, find source eval folders,
-    and write both baselines for each unique (dataset_name, seq_pred, iter).
-    """
+    """Scan each top_dataset and write every baseline per (dataset_name, seq_pred, iter)."""
     eval_ts = datetime.now().strftime("%Y_%m%d_%H%M")
 
     seen = set()   # (dataset_name, seq_pred) already processed
@@ -695,8 +582,7 @@ def compute_and_save_baselines(results_dir: Path, top_datasets: list[str],
                 else:
                     dataset_name = model_id
 
-                # Deduplicate under the base (_RelAbund) name only;
-                # mode variants (_revin1, _softmax1, …) share identical test data.
+                # Deduplicate by base name; mode variants share the same test data.
                 base_name = _base_dataset_name(dataset_name)
 
                 for seq_pred_dir in sorted(model_id_dir.iterdir()):
@@ -759,9 +645,7 @@ def compute_and_save_baselines(results_dir: Path, top_datasets: list[str],
                                 print(line)
 
 
-# ---------------------------------------------------------------------------
 # CLI
-# ---------------------------------------------------------------------------
 
 def main():
     script_dir = Path(__file__).parent

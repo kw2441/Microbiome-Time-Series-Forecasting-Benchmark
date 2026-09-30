@@ -181,7 +181,7 @@ class ExpConfigs:
     # MC_prediction specific
     mc_graph_matrix_path: Optional[str] = None  # path to precomputed .npy adjacency matrix
     mc_use_timestamps: int = 0                   # append x_mark[:,0] as 2nd input channel
-    mc_use_y_mark: int = 0                       # use y_mark query timestamps in decoder (irregular prediction timepoints)
+    mc_use_y_mark: int = 0  # use y_mark query timestamps in the decoder
     mc_gcn_order: int = 1                        # GCN hop order (1=original, 2=two-hop)
     mc_splits: list = field(default_factory=lambda: [0.8, 0.05, 0.15])  # MC_Microbiome time-step split ratios
     mc_cluster_mode: Optional[str] = None        # None=individual/joint, 'abund'=abundance clustering
@@ -198,12 +198,9 @@ class ExpConfigs:
     itr_i: int = 0 # current training iteration. [0, itr-1]
 
     def storage_path(self, *, with_subfolder: bool = True, with_iter: bool = True):
-        """Single source of truth for the experiment storage hierarchy.
+        """Experiment storage path; with_subfolder/with_iter=False give a parent prefix.
 
-        Layout: {checkpoints}/{dataset_name}/{model_id}/{seq_len}_{pred_len}/{subfolder_train}/iter{itr_i}
-        The redundant {model_name} level was removed (model_id already begins with
-        the model name). Pass with_subfolder/with_iter=False to get a parent prefix
-        (e.g. for discovering the latest run during testing).
+        {checkpoints}/{dataset_name}/{model_id}/{seq_len}_{pred_len}/{subfolder_train}/iter{itr_i}
         """
         from pathlib import Path
         p = (Path(self.checkpoints) /

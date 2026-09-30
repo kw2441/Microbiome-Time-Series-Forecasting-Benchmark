@@ -1,25 +1,14 @@
-"""Target-offset alignment for zero-shot forecasting on the microbiome loaders.
-
-Route B targets are the next ``pred_len`` *observed* grid rows after the input
-window, so on a sparse grid the k-th target can sit many grid steps past step k.
-A zero-shot model cannot learn that mapping, so instead of scoring its k-th
-forecast step against the k-th target, it forecasts out to the furthest target
-offset and each target is read at its own offset. This is the rule
-``Irregular-Multivariate-Time-Series-Models/compute_arma.py::_forecast_windows``
-already applies to ARMA.
+"""Zero-shot target alignment: forecast to the furthest target offset and score
+each target at its own grid offset, as compute_arma.py does.
 """
 import numpy as np
 import torch
 
 
 def required_horizon(args, data_provider, flags):
-    """Grid steps a zero-shot model must forecast to reach every target.
+    """Return (horizon, aligned), the grid steps needed to reach every target.
 
-    Loads each split in ``flags`` (which also lets loaders that rewrite
-    ``args.seq_len`` -- EastSound converts hours to rows -- do so before the model
-    is built) and returns ``(horizon, aligned)``. ``aligned`` is False when the
-    dataset exposes no ``target_offsets`` (every non-microbiome loader), in which
-    case the horizon falls back to ``pred_len`` and nothing changes.
+    aligned is False (horizon = pred_len) when the dataset has no target_offsets.
     """
     if not getattr(args, 'zs_align_targets', 0):
         return args.pred_len, False

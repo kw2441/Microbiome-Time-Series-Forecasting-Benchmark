@@ -1,5 +1,4 @@
-# East Sound Metagenomics Dataset
-# FinalTaxaPCT data from Forecasting/Data/Metagenomics_Sci_Data/Data_files/FinalTaxaPCT.csv
+# East Sound metagenomics dataset (Data/Metagenomics_Sci_Data/Data_files/FinalTaxaPCT.csv)
 import math
 import warnings
 import os
@@ -21,17 +20,7 @@ __all__ = ['Data', 'collate_fn', 'collate_fn_patch', 'collate_fn_tpatch']
 
 
 def clr_transform(data):
-    """
-    Apply centered log-ratio (CLR) transformation to compositional data.
-
-    CLR(x_i) = log(x_i / geometric_mean(x))
-
-    Args:
-        data: numpy array of shape (n_samples, n_features) with relative abundances (sum to 1)
-
-    Returns:
-        CLR-transformed data of same shape
-    """
+    """Centred log-ratio transform of (n_samples, n_features) relative abundances."""
     # Add small constant to avoid log(0)
     epsilon = 1e-6
     data_safe = data + epsilon
@@ -46,15 +35,7 @@ def clr_transform(data):
 
 
 def inverse_clr_transform(clr_data):
-    """
-    Inverse centered log-ratio (CLR) transformation to get back relative abundances.
-
-    Args:
-        clr_data: CLR-transformed data
-
-    Returns:
-        Relative abundances (non-normalized, need to be divided by sum for proper composition)
-    """
+    """Inverse CLR; returns unnormalised abundances."""
     # Exponentiate
     exp_data = np.exp(clr_data)
 
@@ -65,16 +46,7 @@ def inverse_clr_transform(clr_data):
 
 
 class Data(Dataset):
-    '''
-    wrapper for East Sound metagenomics dataset (irregular time series)
-
-    - dataset: East Sound FinalTaxaPCT
-    - tasks: forecasting
-    - sampling rate: irregular (varying intervals from hours to days)
-    - time range: May 27 - June 18, 2021
-    - number of variables: 13 (bacterial taxa)
-    - number of samples: created from single time series with sliding window
-    '''
+    '''East Sound metagenomics dataset as an irregular time series (forecasting).'''
     def __init__(
         self,
         configs: ExpConfigs,
@@ -108,10 +80,7 @@ class Data(Dataset):
         if flag == "train":
             self.sample_index = sample_index_train
             if getattr(configs, 'purge_split', 0) and len(sample_index_test) and len(sample_index_train):
-                # Drop training windows whose targets reach the first test target, so no
-                # observation is both a training target and a test target. Samples are
-                # ordered by start, so the first test sample holds the earliest test target.
-                # Mirrors Regular-.../micro_loader.py::compute_route_b_windows(purge=1).
+                # Purge: drop training windows whose targets reach the first test target.
                 first_test_target = self.samples[int(sample_index_test[0])]['y_obs_first']
                 keep = torch.tensor([self.samples[int(i)]['y_obs_last'] < first_test_target
                                      for i in sample_index_train], dtype=torch.bool)
@@ -132,7 +101,7 @@ class Data(Dataset):
         x_mark = sample_dict['x_mark']
         x_mask = sample_dict['x_mask']
 
-        # Temporal permutation: shuffle input values and mask (but not timestamps) for sanity check
+        # Sanity check: shuffle input values and mask over time, keeping timestamps.
         if self.flag == "test" and getattr(self.configs, 'permute_test_input', 0):
             n_obs = x.shape[0]
             if n_obs > 1:
@@ -142,7 +111,7 @@ class Data(Dataset):
                 x = x[perm]
                 x_mask = x_mask[perm]
 
-        # Feature permutation: shuffle feature columns of input values and mask, keeping timestamps
+        # Sanity check: shuffle feature columns of input values and mask.
         if self.flag == "test" and getattr(self.configs, 'permute_feature_test_input', 0):
             n_features = x.shape[1]
             generator = torch.Generator()
@@ -151,8 +120,7 @@ class Data(Dataset):
             x = x[:, perm]
             x_mask = x_mask[:, perm]
 
-        # Full input randomization: shuffle feature columns then shuffle rows, leaving
-        # timestamps (x_mark) intact. Uses the original observed values throughout.
+        # Sanity check: shuffle feature columns, then rows; timestamps kept.
         if self.flag == "test" and getattr(self.configs, 'randomize_test_input', 0):
             n_obs = x.shape[0]
             n_features = x.shape[1]
@@ -170,7 +138,7 @@ class Data(Dataset):
                 x = x[row_perm]
                 x_mask = x_mask[row_perm]
 
-        # WARNING: this is not the final input to the model, they should be processed by collate_fn!
+        # Not the final model input; collate_fn processes it.
         out = {
             "x": x,
             "x_mark": x_mark,
@@ -187,9 +155,7 @@ class Data(Dataset):
         return len(self.sample_index)
 
     def preprocess(self):
-        """
-        Preprocess East Sound data as irregular time series without time alignment
-        """
+        """Load East Sound as an irregular series (no time alignment)."""
         # Load raw data
         df_raw = pd.read_csv(
             os.path.join(self.dataset_root_path, self.configs.dataset_file_name)
@@ -206,29 +172,22 @@ class Data(Dataset):
         # Get feature columns
         feature_cols = [col for col in df_raw.columns if col != 'date']
 
-        # Drop fully-observed all-zero observations (carry no valid composition).
-        # All-NaN / partially-missing rows are kept (masking/imputation handles them).
+        # Drop fully observed all-zero rows; rows with NaN are kept for masking.
         _feat = df_raw[feature_cols].apply(pd.to_numeric, errors='coerce')
         _all_zero = _feat.notna().all(axis=1) & (_feat.sum(axis=1) == 0)
         if _all_zero.any():
             logger.info(f"EastSound: dropping {int(_all_zero.sum())} fully-observed all-zero observation(s)")
             df_raw = df_raw.loc[~_all_zero].reset_index(drop=True)
 
-        # Create samples using sliding window on irregular observations
-        # seq_len represents input period in hours (including missing timepoints within the span)
-        # pred_len represents number of future irregular observations to predict
+        # Sliding windows: seq_len is a span in hours; pred_len counts future observations.
         self.samples = []
         total_len = len(df_raw)
 
-        # Time-span-based window: all observations within seq_len hours are included.
-        # Missing timepoints within the span are absent (not zero-padded), but the full
-        # temporal extent of seq_len hours is respected — consistent with Limony/moving_tongue/SPOT.
+        # Every observation within seq_len hours is included; gaps are not padded.
         seq_len_offset = pd.DateOffset(hours=self.seq_len)
 
-        # Normalise timestamps: x_mark = (date - window_start) / L_TOTAL_td
-        # so x_mark ∈ [0, seq_len/L_TOTAL) and y_mark ∈ [seq_len/L_TOTAL, 1).
-        # Option B: L_TOTAL_td is computed per-window from the actual last y-target date,
-        # guaranteeing all y_marks < 1 even when data gaps push y-targets far beyond seq_len hours.
+        # Timestamps: mark = (date - window_start) / L_TOTAL_td, with L_TOTAL_td set per
+        # window so every y_mark < 1.
 
         i = 0
         while i < total_len:
@@ -252,8 +211,7 @@ class Data(Dataset):
             y_indices = range(last_x_idx + 1, last_x_idx + 1 + self.pred_len)
             y_data = df_raw.iloc[y_indices][feature_cols].values
 
-            # Per-window L_TOTAL_td: span from window start to just past the last y-target date.
-            # This ensures all y_marks are in [0, 1) regardless of how far the y-targets fall.
+            # L_TOTAL_td spans the window start to just past the last target.
             last_y_date = df_raw.iloc[y_indices[-1]]['date']
             L_TOTAL_td = last_y_date - start_time + pd.Timedelta(seconds=1)
 
@@ -263,10 +221,7 @@ class Data(Dataset):
 
             y_time = ((df_raw.iloc[y_indices]['date'] - start_time) / L_TOTAL_td).values
 
-            # Normalize each time point so all features sum to 1
-            # All-zero observations are already dropped in preprocess(), so every
-            # fully-observed row here has a positive sum; the guard only protects
-            # against residual partially-missing (NaN) rows.
+            # Normalise each time point to sum to 1 (NaN-safe).
             x_row_sums = np.nansum(x_data, axis=1, keepdims=True)
             x_row_sums = np.where(x_row_sums == 0, 1, x_row_sums)
             x_data = x_data / x_row_sums
@@ -402,9 +357,7 @@ def fix_nan_y_mark(y_mark):
 def collate_fn(
     batch: list[dict[str, Tensor]],
 ) -> dict[str, Tensor]:
-    '''
-    Standard collate function for irregular time series
-    '''
+    '''Standard collate function.'''
     configs = batch[0]["_configs"]
     seq_len_max_irr: int = configs.seq_len_max_irr
     pred_len_max_irr: int = configs.pred_len_max_irr
@@ -489,9 +442,7 @@ def collate_fn(
 def collate_fn_patch(
     batch: list[dict[str, Tensor]],
 ) -> dict[str, Tensor]:
-    '''
-    Patch-based collate function for irregular time series
-    '''
+    '''Patch-based collate function.'''
     configs = batch[0]["_configs"]
     seq_len_max_irr: int = configs.seq_len_max_irr
     pred_len_max_irr: int = configs.pred_len_max_irr
@@ -621,9 +572,7 @@ def collate_fn_patch(
 def collate_fn_tpatch(
     batch: list[dict[str, Tensor]],
 ) -> dict[str, Tensor]:
-    '''
-    tPatchGNN collate function for irregular time series
-    '''
+    '''tPatchGNN collate function.'''
     configs = batch[0]["_configs"]
 
     xs: list[Tensor] = []

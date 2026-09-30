@@ -1,12 +1,4 @@
-"""analyze_results variant plumbing: _mrevin1 must not disturb existing _revin1 panels.
-
-Run directly:  python tests/test_analyze_variants.py
-
-The dangerous failure mode is silent: before the fix _canonical_name hardcoded
-'revin1', so an _mrevin1 row was renamed into the _revin1 panel and then dropped by
-drop_duplicates -- corrupting figures that had nothing to do with the new arm. These
-tests pin the separation and the no-regression property.
-"""
+"""analyze_results: _mrevin1 rows must not disturb the _revin1 panels."""
 import os
 import sys
 
@@ -52,8 +44,7 @@ def test_variants_land_in_separate_panels():
     assert 'Limony_Class_ffill_mrevin1' in names, names
     # mrevin1 is fill-agnostic, so it is duplicated into every fill panel
     assert 'Limony_Class_zfill_mrevin1' in names, names
-    # and crucially the two arms did not collide: both values survive.
-    # 1 revin1 row (already fill-tagged ffill) + 1 mrevin1 row per fill panel.
+    # The arms must not collide: 1 revin1 row + 1 mrevin1 row per fill panel.
     assert len(out) == 1 + len(ar._FILLS), out[['dataset_name', 'mean']].to_string()
     vals = dict(zip(out['dataset_name'], out['mean']))
     assert vals['Limony_Class_ffill_revin1'] == 1.0
@@ -62,8 +53,7 @@ def test_variants_land_in_separate_panels():
 
 
 def test_mrevin1_does_not_perturb_existing_revin1_rows():
-    """No-regression: canonicalising with or without mrevin1 present must give
-    byte-identical revin1 rows."""
+    """No regression: revin1 rows are identical with or without mrevin1 present."""
     base = [
         _row('DLinear', 'DLinear_Limony_Class_ffill_revin1', 1.0),
         _row('PatchTST', 'PatchTST_Limony_Class_zfill_revin1', 3.0),

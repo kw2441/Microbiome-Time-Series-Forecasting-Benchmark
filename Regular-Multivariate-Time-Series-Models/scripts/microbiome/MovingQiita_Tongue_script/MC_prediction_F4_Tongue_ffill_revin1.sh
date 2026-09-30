@@ -10,12 +10,10 @@
 #SBATCH --mem=24G
 #SBATCH --gpus-per-task=a40:1
 
-# --- site configuration -------------------------------------------------------
-# Set these once per shell (see README). SBATCH_ACCOUNT is read by sbatch itself.
+# Site configuration (sbatch reads SBATCH_ACCOUNT)
 : "${BENCHMARK_ROOT:?set BENCHMARK_ROOT to the directory containing Regular-Multivariate-Time-Series-Models/}"
 : "${DATA_ROOT:?set DATA_ROOT to the directory holding the microbiome datasets}"
 : "${TSLIB_CONDA_ENV:=tslib}"
-# ------------------------------------------------------------------------------
 # Load conda module and activate environment
 module purge
 module load gcc/13.3.0
@@ -28,8 +26,7 @@ export PYTHONNOUSERSITE=1
 
 # Set working directory
 cd "$BENCHMARK_ROOT/Regular-Multivariate-Time-Series-Models"
-# Script parameters (data/protocol flags MATCH the sibling MovingTongue scripts;
-# only the MODEL hyperparameters below differ — this is the fair-comparison axis)
+# Script parameters (only model hyperparameters differ from sibling scripts)
 model_name=MC_prediction
 dataset_root_path=$DATA_ROOT/moving_qiita/split_by_host_site_relative_abundance/padded
 dataset_file_name=F4_Tongue_otu_table_padded.csv
@@ -38,8 +35,7 @@ dataset_file_name=F4_Tongue_otu_table_padded.csv
 # MovingQiita
 model_id=${model_name}_F4_Tongue_ffill_revin1
 
-# F4_Tongue has 186 timepoints; loader needs seq_len + num_test(18) <= 186, so
-# seq_len 180/360 are infeasible (border1 < 0) and are omitted deliberately.
+# seq_len 180/360 omitted: F4_Tongue is too short (186 timepoints).
 for seq_len in 15 30; do
 for pred_len in 3 5 10; do
 label_len=$((seq_len / 2))

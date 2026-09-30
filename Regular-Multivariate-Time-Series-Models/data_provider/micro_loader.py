@@ -8,22 +8,7 @@ from utils.augmentation import run_augmentation_single
 
 
 def clr_transform(data):
-    """
-    Centered Log-Ratio (CLR) transformation for compositional data.
-
-    CLR(x) = log(x / geometric_mean(x))
-
-    Adds epsilon=1e-6 to all non-NaN values before taking log (matching
-    PyOmniTS EastSound/Limony/moving_tongue convention). NaN values propagate
-    naturally through arithmetic and are preserved in the output.
-
-    Args:
-        data: numpy array of shape (n_samples, n_features)
-              Can contain NaN values
-
-    Returns:
-        Transformed data with the same shape, NaN values preserved
-    """
+    """CLR transform; adds 1e-6 to non-NaN values, NaN preserved."""
     epsilon = 1e-6
     data_copy = data.copy().astype(float)
     # Add epsilon to non-NaN values; NaN stays NaN and propagates through log
@@ -34,28 +19,13 @@ def clr_transform(data):
 
 
 def inverse_clr_transform(clr_data):
-    """
-    Inverse CLR transformation to recover relative abundances (rows sum to 1).
-
-    Args:
-        clr_data: numpy array of shape (n_samples, n_features), CLR-transformed
-
-    Returns:
-        Relative abundances with same shape, NaN values preserved
-    """
+    """Inverse CLR back to relative abundances (rows sum to 1); NaN preserved."""
     exp_data = np.exp(clr_data)
     return exp_data / np.nansum(exp_data, axis=1, keepdims=True)
 
 
 def simplex_projection(data):
-    """Normalize each valid (non-NaN) row to the simplex (sum = 1). NaN rows unchanged.
-
-    A valid row that is entirely zero carries no composition and is set to NaN,
-    so it is treated as a missing observation downstream — excluded from valid
-    observations (never a window anchor or target) and imputed as input. This
-    mirrors the IMTS arm, which drops such all-zero observations outright, so
-    both arms score the same observation set.
-    """
+    """Normalise each non-NaN row to sum to 1; all-zero rows become NaN (missing), as in the IMTS arm."""
     data_copy = data.copy().astype(float)
     valid_mask = ~np.isnan(data_copy).any(axis=1)
     valid_rows = data_copy[valid_mask]
@@ -94,70 +64,32 @@ def backward_impute(data):
 
 
 def zero_impute(data):
-    """Fill each NaN row with zeros.
-
-    Applied on the abundance scale, before any CLR transform, so the model
-    receives a fully dense tensor exactly like the forward/backward-fill arms.
-    The pre-imputation validity mask is captured by the caller, so windowing,
-    splits and targets are unaffected by the choice of fill.
-    """
+    """Fill NaN rows with zeros (abundance scale, before CLR)."""
     return np.nan_to_num(data.copy().astype(float), nan=0.0)
 
 
 def mean_impute(data):
-    """Fill each NaN row with the column-wise mean of the observed rows.
+    """Fill NaN rows with the observed column means (base fill for --impute mean_fill).
 
-    Series-level *base* fill for ``--impute mean_fill``. The value that actually
-    reaches the model is the **window**-local mean, written per sampled window by
-    ``_DatasetMicroBase._window_mean_fill``; this pass only guarantees the series
-    is dense (``_assert_dense_windows`` requires that) and leaves any consumer
-    that reads ``data_x`` / ``data_y`` outside the window path with a sane value
-    rather than a NaN.
-
-    Applied on the abundance scale, before any CLR transform, exactly like the
-    forward/backward/zero-fill arms. The mean of observed compositional rows is
-    itself a composition (a convex combination of rows that each sum to 1), so
-    the fill stays on the simplex.
+    The model sees the window-local mean from _DatasetMicroBase._window_mean_fill.
     """
     data_copy = data.copy().astype(float)
     nan_rows = np.isnan(data_copy).any(axis=1)
     if not nan_rows.any():
         return data_copy
     if nan_rows.all():
-        # No observation to average; nothing sensible to fill with. Zero it and let
-        # _assert_dense_windows speak up if such a series is ever actually sampled.
+        # Nothing observed to average; zero-fill.
         return np.nan_to_num(data_copy, nan=0.0)
     data_copy[nan_rows] = data_copy[~nan_rows].mean(axis=0)
     return data_copy
 
 
-def compute_route_b_windows(valid_indices, n_total, seq_len, pred_len, purge=0):
-    """Authoritative Route B windowing — single source of truth.
+def compute_anchored_windows(valid_indices, n_total, seq_len, pred_len, purge=0):
+    """Observation-anchored windows and their chronological 80/10/10 split.
 
-    Given the FULL-series observed-row indices (``valid_indices``), the total
-    number of grid rows (``n_total``) and the row-based ``seq_len`` / ``pred_len``,
-    return the observation-anchored windows and their chronological 80/10/10 split.
-
-    Returns ``(starts_all, splits)`` where:
-        starts_all — np.ndarray of every valid window start (absolute grid row)
-        splits     — dict {'train','val','test'} -> dict with
-                        'window_starts'  : np.ndarray of absolute input-start rows
-                        'pred_indices'   : list of np.ndarray, each holding the
-                                           absolute grid rows of the pred_len
-                                           observed targets for that window
-
-    The returned positions are absolute grid-row indices into the FULL series,
-    which is exactly the coordinate system used when plotting the raw ground
-    truth — so predictions placed at these positions align with ground truth.
-
-    ``purge=1`` removes every training window whose targets reach the first test
-    target. The split is taken over window *starts*, and a window's targets lie
-    ``seq_len`` rows and up to ``pred_len`` observations later, so without this the
-    last training windows can be trained on observations that are later scored as
-    test targets (9 of the 111 benchmark settings, 20 windows in total). Test and
-    validation windows are unchanged, so every method is still scored on the same
-    test targets, and on settings without such overlap the purge is a no-op.
-    ``starts_all`` is the unpurged list.
+    Returns (starts_all, splits): every window start, and per split the absolute
+    window_starts and pred_indices (grid rows of the pred_len observed targets).
+    purge=1 drops training windows whose targets reach the first test target.
     """
     import math
     vi = np.asarray(valid_indices, dtype=int)
@@ -193,48 +125,28 @@ def compute_route_b_windows(valid_indices, n_total, seq_len, pred_len, purge=0):
 
 
 class _DatasetMicroBase(Dataset):
-    """Shared **Route B** windowing for the microbiome regular-grid loaders.
+    """Shared observation-anchored windowing for the microbiome regular-grid loaders.
 
-    Route B (WINDOW_PROTOCOL.md): windows are *observation-anchored* - a window
-    starts at each observed grid row (stride = 1 observation), spans seq_len grid
-    rows (dense), and targets the next pred_len *observed* rows. The 80/10/10
-    chronological split is taken over the resulting observation-window list, NOT
-    over raw grid rows. Subclasses fill self.data_x / self.data_y (FULL series),
-    self.data_stamp (FULL series) and self.valid_indices (FULL-series observed
-    rows), then call self._route_b_split().
+    Subclasses set data_x, data_y, data_stamp and valid_indices on the full series,
+    then call _anchored_split().
     """
-    def _route_b_split(self):
-        _, splits = compute_route_b_windows(
+    def _anchored_split(self):
+        _, splits = compute_anchored_windows(
             self.valid_indices, len(self.data_x), self.seq_len, self.pred_len,
             purge=getattr(self.args, 'purge_split', 0)
         )
         flag = {0: 'train', 1: 'val', 2: 'test'}[self.set_type]
         self.window_starts = splits[flag]['window_starts']
-        # Absolute grid rows of the pred_len observed targets per window (aligned
-        # with self.window_starts); consumed by the abundance visualizer for
-        # correct ground-truth alignment.
+        # Grid rows of each window's observed targets (used by the visualizer).
         self.pred_indices_per_window = splits[flag]['pred_indices']
-        # Grid offset of each target from the forecast origin s_end = start + seq_len:
-        # offset 0 is the first grid row after the window. Route B targets are the next
-        # pred_len *observed* rows, so on a sparse grid these are not 0..pred_len-1.
-        # Consumed by the zero-shot path (--zs_align_targets), which forecasts out to
-        # the furthest offset and reads each target at its own offset -- the same rule
-        # compute_arma.py uses -- instead of scoring grid step k against observation k.
+        # Grid offset of each target after the window (0 = first row after it); used by
+        # --zs_align_targets.
         self.target_offsets = np.array(
             [np.asarray(p, dtype=int) - (int(s) + self.seq_len)
              for s, p in zip(self.window_starts, self.pred_indices_per_window)],
             dtype=int).reshape(len(self.window_starts), self.pred_len)
-        # Per-grid-row observation mask, 1.0 = observed BEFORE --impute ran. Shape
-        # (n_rows, 1): missingness in these loaders is all-or-nothing per row
-        # (orig_valid_mask uses .any(axis=1)), so one column broadcasts across
-        # features everywhere the mask is applied and costs a column instead of N.
-        # Reconstructed from valid_indices rather than plumbed through each
-        # __read_data__ -- exact, because border1 == 0 in all five loaders.
-        #
-        # run_augmentation_single runs before this and can change len(data_x) while
-        # valid_indices still describes the pre-augmentation grid, which would put
-        # row_mask out of step with the data. Windowing is already inconsistent in
-        # that case; refuse rather than hand RevIN a mask pointing at the wrong rows.
+        # (n_rows, 1) mask, 1 = observed before --impute (missingness is per row). It is
+        # rebuilt from valid_indices, which augmentation would invalidate.
         if getattr(self.args, 'augmentation_ratio', 0) > 0 and \
                 getattr(self.args, 'mask_revin', 0):
             raise ValueError(
@@ -248,13 +160,7 @@ class _DatasetMicroBase(Dataset):
         self._report_mask_density()
 
     def _report_mask_density(self):
-        """One-line-per-split diagnostic: how many observed rows each window holds.
-
-        Under --mask_revin a window with a single observed row has zero masked
-        variance, so it normalises to the all-zero tensor and the model can only
-        predict the window mean. That is a property of the sampling grid, not a
-        bug, but it is invisible unless something prints it -- so print it.
-        """
+        """Print how many observed rows each split's windows hold."""
         if len(self.window_starts) == 0:
             return
         counts = np.array([self.row_mask[s:s + self.seq_len].sum()
@@ -267,20 +173,9 @@ class _DatasetMicroBase(Dataset):
               f'{len(counts)} windows have <2 observations')
 
     def _assert_dense_windows(self):
-        """Every sampled window must be NaN-free once imputation has run.
+        """Every sampled window must be NaN-free after imputation (NaN * 0 = NaN in RevIN).
 
-        Exception: ``--impute none`` deliberately leaves the input windows unfilled so
-        that models with native missing-data handling see the real pattern. That mode
-        is gated in run.py to zero_shot_forecast (no RevIN, no training) and to models
-        that build an isnan mask, so the reduction hazard described below cannot arise.
-
-        Still required now that ``self.row_mask`` carries missingness downstream:
-        ``NaN * 0 == NaN`` in IEEE-754, so a NaN sitting in a masked position would
-        poison the masked reduction in RevIN and take the whole batch with it.
-        ``--impute`` therefore stays mandatory even under ``--mask_revin``, where
-        the imputed *value* no longer matters -- only its finiteness does. A NaN
-        slipping through would otherwise surface as a NaN loss hours into a job,
-        so fail here, at dataset construction, where the cause is still obvious.
+        --impute none is exempt; run.py limits it to zero-shot models that handle NaN.
         """
         if self.impute == 'none':
             return
@@ -293,28 +188,12 @@ class _DatasetMicroBase(Dataset):
                 )
 
     def _window_mean_fill(self, seq_x, seq_y, s_begin):
-        """``--impute mean_fill``: fill a window's unobserved rows with its own mean.
+        """--impute mean_fill: fill the window's unobserved rows with its observed mean.
 
-        The mean is taken column-wise over the OBSERVED rows of *this input window*
-        only (``row_mask == 1``) and written into every unobserved row of the same
-        window. That makes the fill window-local: unlike forward/backward/zero fill,
-        which are decided once for the whole series, each sampled window carries a
-        fill value computed from the ``seq_len`` rows the model is about to see.
-
-        Reading the observed rows straight off the already-imputed ``data_x`` is
-        exact, not an approximation: every fill in this module only ever rewrites
-        rows that were entirely NaN (missingness is all-or-nothing per row), and CLR
-        is row-wise, so an observed row holds the same values under every arm.
-
-        seq_y's label half is the last ``label_len`` rows of the same window, so it
-        takes the same window mean. Its prediction half is left alone -- Route B
-        targets are observed rows by construction, so nothing there is imputed.
-
-        Called after the seq_x/seq_y slices are built; returns filled copies.
+        The label half of seq_y gets the same mean; targets are observed. Returns filled copies.
         """
         obs = self.row_mask[s_begin:s_begin + self.seq_len, 0].astype(bool)
-        # A Route B window is anchored on an observed row, so obs.any() always holds;
-        # the guard costs nothing and keeps this honest if the anchoring ever changes.
+        # Windows are anchored on an observed row, so obs.any() always holds.
         if obs.all() or not obs.any():
             return seq_x, seq_y
         window_mean = seq_x[obs].mean(axis=0)
@@ -327,11 +206,8 @@ class _DatasetMicroBase(Dataset):
         return seq_x, seq_y
 
     def _emit(self, index, seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask):
-        """Return one sample; zero-shot runs with --zs_align_targets also get the
-        (pred_len,) grid offsets of this window's targets as a 6th element.
-
-        The trained path is untouched: it keeps the 5-tuple, whose 5th element is
-        the observed-row mask consumed by --mask_revin.
+        """Return one sample; zero-shot runs with --zs_align_targets also get the targets'
+        grid offsets as a 6th element.
         """
         if (getattr(self.args, 'task_name', '') == 'zero_shot_forecast'
                 and getattr(self.args, 'zs_align_targets', 0)):
@@ -347,34 +223,16 @@ class _DatasetMicroBase(Dataset):
 
 
 class Dataset_EastSound(_DatasetMicroBase):
-    """
-    EastSound microbiome data loader that preserves NaN values exactly as they are.
+    """EastSound loader on the 4-hourly grid (mts_preprocessed_4h_backup.csv), NaN preserved.
 
-    Data: Data/Metagenomics_Sci_Data/mts_preprocessed_4h_backup.csv -- the **4-hourly**
-    padded grid (132 rows, 128 observed, 3.0% missing).
-
-    There are two padded grids for this dataset and picking the wrong one silently
-    rescales every window. `mts_preprocessed.csv` was regenerated in June 2026 on a
-    **1-hourly** grid (525 rows, 75.6% missing); with _HOURS_PER_ROW = 4 below, a
-    `--seq_len 48` window on that file spans 12 rows = 12 hours holding ~3
-    observations, not 48 hours holding 12. The scripts therefore name the 4-hourly
-    file explicitly. Irregular-Multivariate-Time-Series-Models/analysis_results/eastsound_variants.py enumerates
-    all three readings and calls the mismatched one 'EastSound_TSLib_effective'.
-
-    For prediction:
-    - label_len: the number of time steps for overlap/context window between input and prediction
-    - pred_len: the number of valid (non-NaN) observations to predict after the input sequence
-
-    The loader will skip NaN rows to find the next pred_len valid observations for prediction.
+    Windows are given in hours (// 4 = rows), which is only correct for this file;
+    targets are the next pred_len observed rows.
     """
     def __init__(self, args, root_path, flag='train', size=None,
                  features='M', data_path='mts_preprocessed_4h_backup.csv',
                  target='OT', timeenc=0, freq='h', seasonal_patterns=None,
                  use_clr=False, impute='forward_fill'):
-        # size [seq_len, label_len, pred_len]
-        # seq_len / label_len arrive in HOURS; rows of the 4-hourly grid are 4 hours
-        # apart, so hours // 4 gives row counts. This only holds for the 4-hourly
-        # file -- see the class docstring before pointing --data_path elsewhere.
+        # size [seq_len, label_len, pred_len]; seq_len/label_len in hours, 4 hours per row.
         _HOURS_PER_ROW = 4
         self.args = args
         # info
@@ -383,9 +241,7 @@ class Dataset_EastSound(_DatasetMicroBase):
             self.label_len = (24 * 4)     // _HOURS_PER_ROW
             self.pred_len  = 24 * 4
         else:
-            # Guard against double-conversion: _build_model triggers one dataset load
-            # to update args before model construction; subsequent loads must not
-            # re-divide the already-converted row counts.
+            # Convert only once; the dataset is loaded again after _build_model.
             if not getattr(args, '_eastsound_size_converted', False):
                 self.seq_len   = size[0] // _HOURS_PER_ROW  # hours → rows
                 self.label_len = size[1] // _HOURS_PER_ROW  # hours → rows
@@ -418,9 +274,7 @@ class Dataset_EastSound(_DatasetMicroBase):
         # Read the CSV file
         df_raw = pd.read_csv(local_fp)
 
-        # Split train/val/test: 80% train, 10% val, 10% test
-        # Route B: keep the FULL series; the 80/10/10 split is taken over the
-        # observation-window list in _route_b_split(), not over raw grid rows.
+        # Keep the full series; the 80/10/10 split is over windows (_anchored_split).
         border1 = 0
         border2 = len(df_raw)
 
@@ -446,8 +300,7 @@ class Dataset_EastSound(_DatasetMicroBase):
         elif self.impute == 'zero_fill':
             data_np = zero_impute(data_np)
         elif self.impute == 'mean_fill':
-            # Base fill only; __getitem__ overwrites each window's unobserved rows
-            # with that window's own observed mean (see _window_mean_fill).
+            # Base fill only; __getitem__ applies each window's mean (_window_mean_fill).
             data_np = mean_impute(data_np)
 
         # Apply CLR transformation if requested
@@ -480,16 +333,14 @@ class Dataset_EastSound(_DatasetMicroBase):
 
         # Valid indices reflect the ORIGINAL missingness pattern (before imputation)
         self.valid_indices = np.where(orig_valid_mask[border1:border2])[0]
-        self._route_b_split()
+        self._anchored_split()
 
     def __getitem__(self, index):
         s_begin = self.window_starts[index]
         s_end = s_begin + self.seq_len
         r_begin = s_end - self.label_len
 
-        # For prediction:
-        # - r_begin to s_end (label_len time steps): overlap/context window
-        # - After s_end: find the next pred_len valid observations to predict
+        # Label half: r_begin to s_end; then the next pred_len observed rows.
 
         # Get the label portion (overlap with input, in time steps)
         seq_y_label = self.data_y[r_begin:s_end]
@@ -504,9 +355,7 @@ class Dataset_EastSound(_DatasetMicroBase):
             seq_y_pred = self.data_y[selected_indices]
             seq_y_pred_mark = self.data_stamp[selected_indices]
         else:
-            # Not enough valid observations remaining
-            # This should be prevented by __len__, but handle gracefully
-            # Take all available valid observations
+            # Too few observations left (prevented by __len__); take what is available.
             if len(valid_pred_indices) > 0:
                 seq_y_pred = self.data_y[valid_pred_indices]
                 seq_y_pred_mark = self.data_stamp[valid_pred_indices]
@@ -536,8 +385,7 @@ class Dataset_EastSound(_DatasetMicroBase):
 
         seq_x = self.data_x[s_begin:s_end]
         seq_x_mark = self.data_stamp[s_begin:s_end]
-        # 5th element: (seq_len, 1) observed-row mask, consumed by --mask_revin.
-        # Stock TSLib loaders still return 4-tuples; the exp loop unpacks batch[:4].
+        # 5th element: (seq_len, 1) observed-row mask for --mask_revin.
         seq_x_mask = self.row_mask[s_begin:s_end]
 
         if self.impute == 'mean_fill':
@@ -546,19 +394,15 @@ class Dataset_EastSound(_DatasetMicroBase):
         return self._emit(index, seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask)
 
     def __len__(self):
-        # Calculate the maximum starting index where we can still have enough valid observations
-        # for prediction (pred_len valid observations after the input sequence)
+        # Need pred_len observations after the input window.
         if len(self.valid_indices) < self.pred_len:
-            # Not enough valid observations in the entire dataset
-            # Return 0 to indicate no valid samples
+            # Too few observations in the whole series.
             return 0
 
-        # Find the last valid index that allows us to have pred_len valid observations after s_end
-        # We need the (pred_len)th valid observation to be available
+        # The pred_len-th observation from the end.
         last_valid_for_pred = self.valid_indices[-self.pred_len]
 
-        # The maximum s_end is last_valid_for_pred (since we need pred_len valid obs starting from s_end)
-        # s_end = s_begin + seq_len, so s_begin = s_end - seq_len
+        # Latest start with s_end (= s_begin + seq_len) at or before that observation.
         max_start_idx = last_valid_for_pred - self.seq_len
 
         return len(self.window_starts)
@@ -568,24 +412,12 @@ class Dataset_EastSound(_DatasetMicroBase):
 
 
 class Dataset_SPOT(_DatasetMicroBase):
-    """
-    SPOT(2022b) microbiome data loader that preserves NaN values exactly as they are.
-
-    Data: Data/SPOT(2022b)/mts_preprocessed/
-    Available datasets:
-    - Eukaryotic18S.csv (17 features, 163 time points)
-    - FreelivingProkaryotic16S.csv (8 features, 163 time points)
-    - ParticleAssociatedProkaryotic16S.csv (11 features, 163 time points)
-    - PhytoplanktonChloroplast16S.csv (9 features, 163 time points)
-
-    This loader keeps NaN values in the dataset without any imputation.
-    """
+    """SPOT loader (Data/SPOT/mts_preprocessed/), NaN preserved; one row per month."""
     def __init__(self, args, root_path, flag='train', size=None,
                  features='M', data_path='Eukaryotic18S.csv',
                  target='OT', timeenc=0, freq='M', seasonal_patterns=None,
                  use_clr=False, impute='forward_fill'):
-        # size [seq_len, label_len, pred_len]
-        # seq_len / label_len are expressed in months; CSV rows are 1 month apart.
+        # size [seq_len, label_len, pred_len]; in months, one row per month.
         _MONTHS_PER_ROW = 1
         self.args = args
         # info
@@ -622,9 +454,7 @@ class Dataset_SPOT(_DatasetMicroBase):
         # Read the CSV file
         df_raw = pd.read_csv(local_fp)
 
-        # Split train/val/test: 80% train, 10% val, 10% test
-        # Route B: keep the FULL series; the 80/10/10 split is taken over the
-        # observation-window list in _route_b_split(), not over raw grid rows.
+        # Keep the full series; the 80/10/10 split is over windows (_anchored_split).
         border1 = 0
         border2 = len(df_raw)
 
@@ -650,8 +480,7 @@ class Dataset_SPOT(_DatasetMicroBase):
         elif self.impute == 'zero_fill':
             data_np = zero_impute(data_np)
         elif self.impute == 'mean_fill':
-            # Base fill only; __getitem__ overwrites each window's unobserved rows
-            # with that window's own observed mean (see _window_mean_fill).
+            # Base fill only; __getitem__ applies each window's mean (_window_mean_fill).
             data_np = mean_impute(data_np)
 
         # Apply CLR transformation if requested
@@ -684,7 +513,7 @@ class Dataset_SPOT(_DatasetMicroBase):
 
         # Valid indices reflect the ORIGINAL missingness pattern (before imputation)
         self.valid_indices = np.where(orig_valid_mask[border1:border2])[0]
-        self._route_b_split()
+        self._anchored_split()
 
     def __getitem__(self, index):
         s_begin = self.window_starts[index]
@@ -729,8 +558,7 @@ class Dataset_SPOT(_DatasetMicroBase):
 
         seq_x = self.data_x[s_begin:s_end]
         seq_x_mark = self.data_stamp[s_begin:s_end]
-        # 5th element: (seq_len, 1) observed-row mask, consumed by --mask_revin.
-        # Stock TSLib loaders still return 4-tuples; the exp loop unpacks batch[:4].
+        # 5th element: (seq_len, 1) observed-row mask for --mask_revin.
         seq_x_mask = self.row_mask[s_begin:s_end]
 
         if self.impute == 'mean_fill':
@@ -752,31 +580,12 @@ class Dataset_SPOT(_DatasetMicroBase):
 
 
 class Dataset_Limony(_DatasetMicroBase):
-    """
-    Limony microbiome data loader that preserves NaN values exactly as they are.
-
-    Data: Data/limony/mts_preprocessed/
-    Available datasets (7 taxonomic levels × 2 variants = 14 datasets):
-    - Kingdom_table.csv / Kingdom_table_standard.csv (4 features)
-    - Phylum_table.csv / Phylum_table_standard.csv (39 features)
-    - Class_table.csv / Class_table_standard.csv (90 features)
-    - Order_table.csv / Order_table_standard.csv (205 features)
-    - Family_Lineage_table.csv / Family_Lineage_table_standard.csv (346 features)
-    - Genus_Clade_table.csv / Genus_Clade_table_standard.csv (575/574 features)
-    - Species_Tribe_table.csv / Species_Tribe_table_standard.csv (613/612 features)
-
-    Standard vs non-standard: Standard versions have filtered time points.
-    Time points: 6980 (non-standard) or 6576 (standard)
-    Date range: 2000-03-15 to 2019-04-24 (non-standard) or 2001-04-23 to 2019-04-24 (standard)
-
-    This loader keeps NaN values in the dataset without any imputation.
-    """
+    """Limony loader (Data/limony/mts_preprocessed/), NaN preserved; one row per day."""
     def __init__(self, args, root_path, flag='train', size=None,
                  features='M', data_path='Class_table.csv',
                  target='OT', timeenc=0, freq='D', seasonal_patterns=None,
                  use_clr=False, impute='forward_fill'):
-        # size [seq_len, label_len, pred_len]
-        # seq_len / label_len are expressed in days; CSV rows are 1 day apart.
+        # size [seq_len, label_len, pred_len]; in days, one row per day.
         _DAYS_PER_ROW = 1
         self.args = args
         # info
@@ -813,9 +622,7 @@ class Dataset_Limony(_DatasetMicroBase):
         # Read the CSV file
         df_raw = pd.read_csv(local_fp)
 
-        # Split train/val/test: 80% train, 10% val, 10% test
-        # Route B: keep the FULL series; the 80/10/10 split is taken over the
-        # observation-window list in _route_b_split(), not over raw grid rows.
+        # Keep the full series; the 80/10/10 split is over windows (_anchored_split).
         border1 = 0
         border2 = len(df_raw)
 
@@ -841,8 +648,7 @@ class Dataset_Limony(_DatasetMicroBase):
         elif self.impute == 'zero_fill':
             data_np = zero_impute(data_np)
         elif self.impute == 'mean_fill':
-            # Base fill only; __getitem__ overwrites each window's unobserved rows
-            # with that window's own observed mean (see _window_mean_fill).
+            # Base fill only; __getitem__ applies each window's mean (_window_mean_fill).
             data_np = mean_impute(data_np)
 
         # Apply CLR transformation if requested
@@ -875,7 +681,7 @@ class Dataset_Limony(_DatasetMicroBase):
 
         # Valid indices reflect the ORIGINAL missingness pattern (before imputation)
         self.valid_indices = np.where(orig_valid_mask[border1:border2])[0]
-        self._route_b_split()
+        self._anchored_split()
 
     def __getitem__(self, index):
         s_begin = self.window_starts[index]
@@ -920,8 +726,7 @@ class Dataset_Limony(_DatasetMicroBase):
 
         seq_x = self.data_x[s_begin:s_end]
         seq_x_mark = self.data_stamp[s_begin:s_end]
-        # 5th element: (seq_len, 1) observed-row mask, consumed by --mask_revin.
-        # Stock TSLib loaders still return 4-tuples; the exp loop unpacks batch[:4].
+        # 5th element: (seq_len, 1) observed-row mask for --mask_revin.
         seq_x_mask = self.row_mask[s_begin:s_end]
 
         if self.impute == 'mean_fill':
@@ -943,20 +748,9 @@ class Dataset_Limony(_DatasetMicroBase):
 
 
 class Dataset_MovingQiita(_DatasetMicroBase):
-    """
-    Moving Qiita microbiome data loader that preserves NaN values exactly as they are.
+    """Moving Pictures tongue loader (Data/moving_qiita/.../padded/), NaN preserved; one row per day.
 
-    Data: Data/moving_qiita/split_by_host_site_relative_abundance/padded/
-    Available datasets:
-    - F4_Tongue_otu_table_padded.csv (293 features, 186 time points)
-    - M3_Tongue_otu_table_padded.csv (394 features, 444 time points)
-
-    CSV structure:
-    - Column 0: collection_timestamp (date)
-    - Column 1: days_since_experiment_start (integer)
-    - Columns 2+: OTU features (already in relative abundance, rows sum to 1.0)
-
-    This loader keeps NaN values in the dataset without any imputation.
+    Columns: collection_timestamp, days_since_experiment_start, OTU relative abundances.
     """
     def __init__(self, args, root_path, flag='train', size=None,
                  features='M', data_path='F4_Tongue_otu_table_padded.csv',
@@ -996,8 +790,7 @@ class Dataset_MovingQiita(_DatasetMicroBase):
 
         df_raw = pd.read_csv(local_fp)
 
-        # Route B: keep the FULL series; the 80/10/10 split is taken over the
-        # observation-window list in _route_b_split(), not over raw grid rows.
+        # Keep the full series; the 80/10/10 split is over windows (_anchored_split).
         border1 = 0
         border2 = len(df_raw)
 
@@ -1022,8 +815,7 @@ class Dataset_MovingQiita(_DatasetMicroBase):
         elif self.impute == 'zero_fill':
             data_np = zero_impute(data_np)
         elif self.impute == 'mean_fill':
-            # Base fill only; __getitem__ overwrites each window's unobserved rows
-            # with that window's own observed mean (see _window_mean_fill).
+            # Base fill only; __getitem__ applies each window's mean (_window_mean_fill).
             data_np = mean_impute(data_np)
 
         if self.use_clr:
@@ -1055,7 +847,7 @@ class Dataset_MovingQiita(_DatasetMicroBase):
 
         # Valid indices reflect the ORIGINAL missingness pattern (before imputation)
         self.valid_indices = np.where(orig_valid_mask[border1:border2])[0]
-        self._route_b_split()
+        self._anchored_split()
 
     def __getitem__(self, index):
         s_begin = self.window_starts[index]
@@ -1096,8 +888,7 @@ class Dataset_MovingQiita(_DatasetMicroBase):
 
         seq_x = self.data_x[s_begin:s_end]
         seq_x_mark = self.data_stamp[s_begin:s_end]
-        # 5th element: (seq_len, 1) observed-row mask, consumed by --mask_revin.
-        # Stock TSLib loaders still return 4-tuples; the exp loop unpacks batch[:4].
+        # 5th element: (seq_len, 1) observed-row mask for --mask_revin.
         seq_x_mask = self.row_mask[s_begin:s_end]
 
         if self.impute == 'mean_fill':
@@ -1119,25 +910,7 @@ class Dataset_MovingQiita(_DatasetMicroBase):
 
 
 class Dataset_MC_Microbiome(_DatasetMicroBase):
-    """
-    MC Microbiome dataset for TSLib (regular-grid windowing).
-
-    Reads the daily-padded mts_preprocessed.csv produced by
-    MC-prediction/results/data_reformatted/pad_missing_dates.py.
-    Missing dates are represented as NaN rows (same convention as
-    Dataset_Limony and Dataset_EastSound).
-
-    Data: MC-prediction/results/data_reformatted/mts_preprocessed.csv
-    Columns: date, <taxa features...>
-
-    Args:
-        args:       TSLib argument namespace
-        root_path:  directory containing mts_preprocessed.csv
-        data_path:  filename of the padded CSV (default 'mts_preprocessed.csv')
-        use_clr:    apply CLR transform after simplex projection
-        impute:     imputation method: 'forward_fill', 'backward_fill', 'zero_fill'
-                    or 'mean_fill' (window-local; see _window_mean_fill)
-    """
+    """MC-prediction dataset on its daily-padded grid (mts_preprocessed.csv); NaN rows are missing dates."""
     def __init__(self, args, root_path, flag='train', size=None,
                  features='M', data_path='mts_preprocessed.csv',
                  target='OT', timeenc=0, freq='D', seasonal_patterns=None,
@@ -1175,9 +948,7 @@ class Dataset_MC_Microbiome(_DatasetMicroBase):
         local_fp = os.path.join(self.root_path, self.data_path)
         df_raw = pd.read_csv(local_fp)
 
-        # Split train/val/test: 80% train, 10% val, 10% test
-        # Route B: keep the FULL series; the 80/10/10 split is taken over the
-        # observation-window list in _route_b_split(), not over raw grid rows.
+        # Keep the full series; the 80/10/10 split is over windows (_anchored_split).
         border1 = 0
         border2 = len(df_raw)
 
@@ -1204,8 +975,7 @@ class Dataset_MC_Microbiome(_DatasetMicroBase):
         elif self.impute == 'zero_fill':
             data_np = zero_impute(data_np)
         elif self.impute == 'mean_fill':
-            # Base fill only; __getitem__ overwrites each window's unobserved rows
-            # with that window's own observed mean (see _window_mean_fill).
+            # Base fill only; __getitem__ applies each window's mean (_window_mean_fill).
             data_np = mean_impute(data_np)
 
         # Apply CLR transformation if requested
@@ -1239,7 +1009,7 @@ class Dataset_MC_Microbiome(_DatasetMicroBase):
 
         # Valid indices reflect the ORIGINAL missingness pattern (before imputation)
         self.valid_indices = np.where(orig_valid_mask[border1:border2])[0]
-        self._route_b_split()
+        self._anchored_split()
 
     def __getitem__(self, index):
         s_begin = self.window_starts[index]
@@ -1280,8 +1050,7 @@ class Dataset_MC_Microbiome(_DatasetMicroBase):
 
         seq_x = self.data_x[s_begin:s_end]
         seq_x_mark = self.data_stamp[s_begin:s_end]
-        # 5th element: (seq_len, 1) observed-row mask, consumed by --mask_revin.
-        # Stock TSLib loaders still return 4-tuples; the exp loop unpacks batch[:4].
+        # 5th element: (seq_len, 1) observed-row mask for --mask_revin.
         seq_x_mask = self.row_mask[s_begin:s_end]
 
         if self.impute == 'mean_fill':
@@ -1303,15 +1072,5 @@ class Dataset_MC_Microbiome(_DatasetMicroBase):
 
 
 class Dataset_Chrismas(Dataset_MC_Microbiome):
-    """
-    Chrismas (Christmas et al. 2023) daily-grid loader.
-
-    Identical preprocessing/windowing contract to Dataset_MC_Microbiome
-    (daily-padded mts_preprocessed CSV: 'date' column + per-taxon relative
-    abundances; per-row simplex projection; forward-fill the input; targets are
-    the next pred_len *observed* timepoints via the pre-imputation valid mask).
-
-    Data: Data/chrismas_et_al_2023/mts_preprocessed/<level>_table.csv
-        Genus_table.csv  (91 taxa)   Species_table.csv (187 taxa)
-    """
+    """Chrismas (Christmas et al. 2023) daily-grid loader; same contract as Dataset_MC_Microbiome."""
     pass

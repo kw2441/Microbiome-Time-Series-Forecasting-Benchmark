@@ -1,12 +1,4 @@
-"""EastSound must read the 4-hourly grid, so --seq_len means what it says.
-
-Run directly:  python tests/test_eastsound_grid.py
-
-Two padded grids exist for this dataset and the loader's `hours // 4` conversion is
-only correct for one of them. On the 1-hourly file a '--seq_len 48' window silently
-becomes 12 hours holding ~3 observations. This pins the intended geometry, and
-cross-checks it against the PyOmniTS analysis that already migrated to this grid.
-"""
+"""EastSound must read the 4-hourly grid, so --seq_len is in hours."""
 import argparse
 import os
 import sys
@@ -20,9 +12,7 @@ from data_provider.micro_loader import Dataset_EastSound
 
 import os
 
-# Site paths come from the environment so the code is not tied to one cluster.
-#   BENCHMARK_ROOT -- directory containing Regular-Multivariate-Time-Series-Models/ and Irregular-Multivariate-Time-Series-Models/
-#   DATA_ROOT      -- directory holding the microbiome datasets (not distributed)
+# Site paths: BENCHMARK_ROOT (repo root) and DATA_ROOT (datasets).
 _BENCHMARK_ROOT = os.environ.get("BENCHMARK_ROOT", os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
 _DATA_ROOT = os.environ.get("DATA_ROOT", os.path.join(_BENCHMARK_ROOT, "Data"))
@@ -39,10 +29,7 @@ def _build(seq_len_hours, data_path=FOURH, flag='test'):
     return Dataset_EastSound(
         args=args, root_path=DATA_ROOT, flag=flag,
         size=[seq_len_hours, seq_len_hours // 2, 3], features='M',
-        # timeenc=1 matches production: --embed defaults to 'timeF', and
-        # data_factory maps that to timeenc=1. (The timeenc=0 branch in this loader
-        # calls df.drop(labels, 1), which pandas 2.x rejects -- pre-existing, and
-        # unreachable from the scripts.)
+        # timeenc=1, as data_factory passes under the default --embed timeF.
         data_path=data_path, target='OT', timeenc=1, freq='h',
         use_clr=False, impute='forward_fill')
 

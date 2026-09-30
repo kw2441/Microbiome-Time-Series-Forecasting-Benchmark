@@ -21,16 +21,13 @@ warnings.filterwarnings('ignore')
 
 class Exp_Zero_Shot_Forecast(Exp_Basic):
     def __init__(self, args):
-        # Before super(): Exp_Basic.__init__ builds the model, and the wrappers size
-        # their forecast by args.zs_horizon. Loading the splits here also lets
-        # EastSound convert seq_len from hours to rows before Moirai reads it.
+        # Before super(), which builds the model: sets args.zs_horizon and EastSound's row-based seq_len.
         flags = ['test'] + (['train', 'val'] if getattr(args, 'save_split_arrays', 0) else [])
         args.zs_horizon, self.zs_aligned = required_horizon(args, data_provider, flags)
         super(Exp_Zero_Shot_Forecast, self).__init__(args)
 
     def _select_outputs(self, outputs, batch):
-        """Forecast steps to score: each target's own grid offset when aligned,
-        otherwise the last pred_len steps (the pre-2026-09-23 rule)."""
+        """Steps to score: each target's grid offset if aligned, else the last pred_len."""
         if self.zs_aligned and len(batch) > 5:
             return gather_targets(outputs, batch[5])
         return outputs[:, -self.args.pred_len:, :]
@@ -72,8 +69,7 @@ class Exp_Zero_Shot_Forecast(Exp_Basic):
         self.model.eval()
         with torch.no_grad():
             for i, batch in enumerate(test_loader):
-                # batch is 5 elements from the microbiome loaders (5th = observed-row mask)
-                # and 4 from every stock TSLib loader, so slice rather than unpack.
+                # Microbiome loaders yield 5 elements (5th = row mask), stock loaders 4.
                 batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
                 batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
                 batch_x = batch_x.float().to(self.device)
@@ -82,11 +78,7 @@ class Exp_Zero_Shot_Forecast(Exp_Basic):
                 batch_x_mark = batch_x_mark.float().to(self.device)
                 batch_y_mark = batch_y_mark.float().to(self.device)
 
-                # Replace NaN with 0 in encoder input (no-op for clean datasets).
-                # Under --impute none the NaN *is* the signal: Chronos2/Moirai/TiRex
-                # each derive an observation mask from isnan, so zeroing it here would
-                # silently turn "missing" into "observed zero". run.py restricts that
-                # mode to those models.
+                # NaN -> 0, except under --impute none, where the models handle NaN themselves.
                 if self.args.impute != 'none':
                     batch_x = torch.nan_to_num(batch_x, nan=0.0)
 
@@ -138,10 +130,7 @@ class Exp_Zero_Shot_Forecast(Exp_Basic):
                     gt_list.append(gt)
                     pd_list.append(pd)
 
-        # Figure generation disabled for the simplex-fix reruns (see
-        # exp_long_term_forecasting.py); regenerate from the saved arrays if needed.
-        # if gt_list:
-        #     visual(gt_list, pd_list, os.path.join(folder_path, 'all_samples.pdf'))
+        # Figure generation disabled; regenerate from the saved arrays if needed.
 
         preds = np.concatenate(preds, axis=0)
         trues = np.concatenate(trues, axis=0)
@@ -152,9 +141,7 @@ class Exp_Zero_Shot_Forecast(Exp_Basic):
         inputs = inputs.reshape(-1, inputs.shape[-2], inputs.shape[-1])
         print('test shape:', preds.shape, trues.shape)
 
-        # Simplex projection: clip negatives and L1-normalise to compositional
-        # (mirrors exp_long_term_forecasting.py so zero-shot preds match the
-        # trained-model scoring; applied before metric() and before save)
+        # Simplex projection, as for trained models, before scoring and saving.
         preds = simplex_project_np(preds)
 
         # result save
@@ -212,8 +199,7 @@ class Exp_Zero_Shot_Forecast(Exp_Basic):
                 self.model.eval()
                 with torch.no_grad():
                     for batch in split_loader:
-                        # batch is 5 elements from the microbiome loaders (5th = observed-row mask)
-                        # and 4 from every stock TSLib loader, so slice rather than unpack.
+                        # Microbiome loaders yield 5 elements (5th = row mask), stock loaders 4.
                         batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
                         batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
                         batch_x = batch_x.float().to(self.device)

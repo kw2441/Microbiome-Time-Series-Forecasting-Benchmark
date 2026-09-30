@@ -17,22 +17,13 @@ import numpy as np
 def main(args, Exp):
     fix_seed_list = range(2024, 2024 + args.itr)
 
-    # Some loaders rewrite args.seq_len on their first construction to convert the
-    # CLI value into row counts (Dataset_EastSound: hours -> rows, i.e. //4) and
-    # guard against re-converting. build_setting must therefore pin the values the
-    # run was launched with: reading args.seq_len per iteration puts iter0 under
-    # e.g. 12_3/ and iters 1..N-1 under 3_3/, so only iter0 is picked up by
-    # analyze_results.py -- and for seq_len=48 the mutated 12_* path collides with
-    # a genuine 12_* run.
+    # Pin the launch seq_len: loaders may rewrite args.seq_len (EastSound hours -> rows),
+    # which would otherwise split one run's iterations across storage paths.
     launch_seq_len = args.seq_len
     launch_pred_len = args.pred_len
 
     def build_setting(subfolder, ii):
-        # Clean nested storage layout, mirroring Irregular-Multivariate-Time-Series-Models:
-        #   storage/{data}/{model_id}/{seq_len}_{pred_len}/{timestamp}/iter{ii}
-        # The redundant {model_name}/flattened-hyperparam folder name was removed
-        # (model_id already identifies model+dataset+variant); {timestamp} keeps
-        # re-runs from overwriting. exp_*.py split off the trailing /{ii}.
+        # storage/{data}/{model_id}/{seq_len}_{pred_len}/{timestamp}/iter{ii}
         return '{}/{}/{}_{}/{}/{}'.format(
             args.data,
             args.model_id,
@@ -42,9 +33,7 @@ def main(args, Exp):
             ii)
 
     def train_with_auto_batch_reduction(setting):
-        """
-        Create Exp and run training, automatically reducing batch size on CUDA OOM errors.
-        """
+        """Run the experiment, reducing batch size on CUDA OOM."""
         while args.batch_size >= 1:
             try:
                 exp = Exp(args)
@@ -183,13 +172,13 @@ if __name__ == '__main__':
     parser.add_argument('--purge_split', type=int, default=0,
                         help='microbiome loaders: drop training windows whose targets reach the '
                              'first test target, so no observation is both a training target and a '
-                             'test target (data_provider/micro_loader.py::compute_route_b_windows). '
+                             'test target (data_provider/micro_loader.py::compute_anchored_windows). '
                              'Test and validation windows are unchanged. 0=off 1=on.')
     parser.add_argument('--zs_align_targets', type=int, default=1,
                         help='zero_shot_forecast on the microbiome loaders: forecast out to the grid '
                              'offset of the furthest target and score each target at its own offset, '
                              'rather than scoring grid step k against the k-th next observation. '
-                             'Route B targets are observations, so on a sparse grid (limony, 93%% '
+                             'Targets are observations, so on a sparse grid (limony, 93%% '
                              'missing) step k and target k can be weeks apart. 1=on (default), '
                              '0=the pre-2026-09-23 behaviour.')
     parser.add_argument('--down_sampling_layers', type=int, default=0, help='num of down sampling layers')
@@ -310,12 +299,7 @@ if __name__ == '__main__':
                          f'{sorted(_MASK_AWARE_DATA)}')
 
     if args.impute == 'none':
-        # Models that handle raw NaN themselves, so it is signal rather than poison.
-        # Chronos2/TiRex derive an isnan observation mask and feed it to the model;
-        # Moirai (v2) flags observed steps and fills with CausalMeanImputation;
-        # TimesFM 2.5 applies strip_leading_nans + linear_interpolation. The last two
-        # are imputation-based rather than mask-based -- still the model's own
-        # missing-data policy, which is what this arm compares against ours.
+        # Models that handle NaN input themselves (mask- or imputation-based).
         _NATIVE_NAN_MODELS = {'Chronos2', 'Moirai', 'TiRex', 'TimesFM'}
         if args.task_name != 'zero_shot_forecast':
             parser.error(f'--impute none is only valid for --task_name '

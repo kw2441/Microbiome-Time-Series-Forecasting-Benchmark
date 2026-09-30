@@ -1,11 +1,4 @@
-"""The tolerant batch-unpack idiom must handle 4- and 5-element batches alike.
-
-Run directly:  python tests/test_batch_unpack.py
-
-The exp loops slice `batch[:4]` and probe `len(batch) > 4` for the mask. Stock TSLib
-loaders yield 4 elements, the microbiome loaders yield 5. This pins the contract
-without needing either dataset on disk (ETTh1 is not vendored in this tree).
-"""
+"""Batch unpacking must handle 4-element (stock) and 5-element (microbiome) batches."""
 import os
 import sys
 

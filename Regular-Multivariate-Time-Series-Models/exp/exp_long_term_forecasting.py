@@ -22,17 +22,12 @@ warnings.filterwarnings('ignore')
 
 class Exp_Long_Term_Forecast(Exp_Basic):
     def __init__(self, args):
-        # Set before super(): Exp_Basic.__init__ calls _build_model(), and for
-        # MC_prediction that reaches _mc_graph_series, which reads this flag.
+        # Set before super(): _build_model reads it for MC_prediction.
         self.use_mask_revin = bool(getattr(args, 'mask_revin', 0))
         super(Exp_Long_Term_Forecast, self).__init__(args)
-        # Canonical RevIN (layers/StandardNorm.Normalize), applied uniformly to
-        # every model so --revin means the same thing everywhere. affine=False
-        # keeps it parameter-free, which is what lets it live out here on the
-        # experiment rather than inside each model's forward pass.
+        # Parameter-free RevIN applied to every model at the experiment level.
         self.revin_layer = Normalize(args.enc_in, affine=False)
-        # Checked after super() so it sees the seq_len/label_len that the loader
-        # may have rewritten (hours -> row counts) during _build_model.
+        # After super(), which may rewrite seq_len/label_len (hours -> rows).
         if self.use_mask_revin and args.label_len > args.seq_len:
             raise ValueError(
                 f'--mask_revin 1 needs label_len <= seq_len (got {args.label_len} > '
@@ -40,15 +35,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 f'window, which is where its observation mask comes from.')
 
     def _revin_norm(self, x, mask=None):
-        """Normalise the encoder window; also returns the stats for the decoder.
+        """Normalise the encoder window; also return the stats for the decoder.
 
-        The label half of dec_inp has to be scaled by the *same* window
-        statistics as the encoder input, so they are handed back explicitly
-        rather than read off the module at the call site.
-
-        With --mask_revin the statistics come from observed steps only and the
-        unobserved steps are forced to 0 in normalised space, so the --impute fill
-        value never reaches the model.
+        Under --mask_revin, statistics use observed steps and unobserved steps become 0.
         """
         if not self.args.revin:
             return x, None, None
@@ -60,17 +49,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         return self.revin_layer(x, 'denorm') if self.args.revin else x
 
     def _revin_norm_dec(self, dec_inp, means, stdev, x_mask=None):
-        """Scale the label half of dec_inp by the encoder-window statistics.
+        """Scale dec_inp's label half by the encoder-window statistics.
 
-        r_begin = s_end - label_len and s_begin = s_end - seq_len, so with
-        label_len <= seq_len the label rows *are* the last label_len rows of the
-        encoder window (data_x and data_y are the same array) -- hence the tail of
-        x_mask is the label half's observation mask.
-
-        Masking it too is what makes the whole encoder-decoder pass fill-independent
-        rather than just the encoder: without it every encoder-decoder model still
-        reads imputed values through dec_inp. The prediction half is already zeros,
-        which is the window mean once denormalised, so it needs nothing.
+        The label half is the encoder window's tail, so it takes the tail of x_mask.
         """
         if not self.args.revin or self.args.label_len <= 0:
             return dec_inp
@@ -81,14 +62,10 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         return dec_inp
 
     def _build_model(self):
-        # Pre-load the training dataset so that custom datasets (e.g. EastSound_NaN)
-        # can update args (e.g. convert seq_len/label_len from hours to row counts)
-        # before the model is built with those dimensions.
+        # Load the training data first: loaders may rewrite args (EastSound hours -> rows).
         train_data, _ = data_provider(self.args, 'train')
         if self.args.model == 'MC_prediction':
-            # MC_prediction learns its graphical-lasso adjacency at construction
-            # time (models/MC_prediction.py::build_graph_matrix), so it needs the
-            # series before the model exists.
+            # MC_prediction learns its adjacency at construction, so it needs the series now.
             self.args.mc_graph_train_data = self._mc_graph_series(train_data)
         model = self.model_dict[self.args.model].Model(self.args).float()
 
@@ -97,12 +74,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         return model
 
     def _mc_graph_series(self, train_data):
-        """Rows MC_prediction may learn its adjacency from.
+        """Rows MC_prediction learns its adjacency from.
 
-        --mc_graph_source all  : the full series, as the original find_best_graph
-                                 does (it fits on `data.all`, val/test included).
-        --mc_graph_source train: truncated at the last grid row the training split
-                                 actually consumes, so no val/test row leaks in.
+        'all': the full series, as the original does; 'train': up to the last training row.
         """
         source = getattr(self.args, 'mc_graph_source', 'train')
         if source in ('', 'none', 'None'):
@@ -115,14 +89,8 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             return None
         data_x = np.asarray(data_x)
 
-        # Under --mask_revin, learn the adjacency from OBSERVED rows only. Otherwise
-        # forward-fill hands build_graph_matrix duplicated rows (inflating pairwise
-        # correlations) and zero-fill hands it structural zeros; either way the
-        # precision matrix is distorted by the fill, and MC_prediction would be the
-        # one model whose results still depended on --impute. build_graph_matrix
-        # already drops NaN rows first, so blanking the imputed ones hands it exactly
-        # the observed sub-series. Imputation only ever writes to rows that were
-        # entirely NaN, so this inverts it exactly.
+        # Under --mask_revin, learn the adjacency from observed rows only, so the graph
+        # does not depend on --impute.
         row_mask = getattr(train_data, 'row_mask', None)
         if self.use_mask_revin and row_mask is not None:
             data_x = data_x.copy()
@@ -170,8 +138,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         self.model.eval()
         with torch.no_grad():
             for i, batch in enumerate(vali_loader):
-                # batch is 5 elements from the microbiome loaders (5th = observed-row mask)
-                # and 4 from every stock TSLib loader, so slice rather than unpack.
+                # Microbiome loaders yield 5 elements (5th = row mask), stock loaders 4.
                 batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
                 batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
                 batch_x = batch_x.float().to(self.device)
@@ -180,8 +147,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 batch_x_mark = batch_x_mark.float().to(self.device)
                 batch_y_mark = batch_y_mark.float().to(self.device)
 
-                # Canonical RevIN. The window is already dense: --impute fills
-                # every gap in data space before the loader hands it over.
+                # Experiment-level RevIN; the window is already dense (--impute).
                 batch_x, means, stdev = self._revin_norm(batch_x, batch_x_mask)
 
                 # decoder input
@@ -242,8 +208,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             self.model.train()
             epoch_time = time.time()
             for i, batch in enumerate(train_loader):
-                # batch is 5 elements from the microbiome loaders (5th = observed-row mask)
-                # and 4 from every stock TSLib loader, so slice rather than unpack.
+                # Microbiome loaders yield 5 elements (5th = row mask), stock loaders 4.
                 batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
                 batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
                 iter_count += 1
@@ -253,8 +218,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 batch_x_mark = batch_x_mark.float().to(self.device)
                 batch_y_mark = batch_y_mark.float().to(self.device)
 
-                # Canonical RevIN. The window is already dense: --impute fills
-                # every gap in data space before the loader hands it over.
+                # Experiment-level RevIN; the window is already dense (--impute).
                 batch_x, means, stdev = self._revin_norm(batch_x, batch_x_mask)
 
                 # decoder input
@@ -324,9 +288,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         base_setting, ii = setting.rsplit('/', 1)
         iter_dir = f'iter{ii}'
 
-        # Build eval subfolder documenting loss/flag config (mirrors PyOmniTS convention)
-        # The softmax head is gone and simplex projection is unconditional; the
-        # tag keeps its shape so existing result parsers keep matching.
+        # Eval subfolder tag (PyOmniTS convention); format kept for existing parsers.
         eval_ts = datetime.datetime.now().strftime("%Y_%m%d_%H%M")
         eval_dir = f"eval_loss{self.args.loss}_softmax0_simplexproj1_{eval_ts}"
         folder_path = os.path.join(self.args.storage, base_setting, iter_dir, eval_dir) + '/'
@@ -348,8 +310,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         self.model.eval()
         with torch.no_grad():
             for i, batch in enumerate(test_loader):
-                # batch is 5 elements from the microbiome loaders (5th = observed-row mask)
-                # and 4 from every stock TSLib loader, so slice rather than unpack.
+                # Microbiome loaders yield 5 elements (5th = row mask), stock loaders 4.
                 batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
                 batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
                 batch_x = batch_x.float().to(self.device)
@@ -358,8 +319,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 batch_x_mark = batch_x_mark.float().to(self.device)
                 batch_y_mark = batch_y_mark.float().to(self.device)
 
-                # Canonical RevIN. The window is already dense: --impute fills
-                # every gap in data space before the loader hands it over.
+                # Experiment-level RevIN; the window is already dense (--impute).
                 batch_x, means, stdev = self._revin_norm(batch_x, batch_x_mask)
 
                 # decoder input
@@ -423,10 +383,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                     gt_list.append(gt)
                     pd_list.append(pd)
 
-        # Figure generation disabled for the simplex-fix reruns: plotting is pure
-        # overhead here and all_samples.pdf can be regenerated from the saved arrays.
-        # if gt_list:
-        #     visual(gt_list, pd_list, os.path.join(folder_path, 'all_samples.pdf'))
+        # Figure generation disabled; regenerate from the saved arrays if needed.
 
         preds = np.concatenate(preds, axis=0)
         trues = np.concatenate(trues, axis=0)
@@ -437,8 +394,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         inputs = inputs.reshape(-1, inputs.shape[-2], inputs.shape[-1])
         print('test shape:', preds.shape, trues.shape)
 
-        # Simplex projection: clip negatives and L1-normalise to compositional.
-        # Unconditional — every reported prediction lives on the simplex.
+        # Simplex projection: every reported prediction lies on the simplex.
         preds = simplex_project_np(preds)
 
         # dtw calculation
@@ -477,7 +433,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 
         # Save train and val predictions for full-trajectory plotting
         if getattr(self.args, 'save_arrays', 1) and getattr(self.args, 'save_split_arrays', 0):
-            # Save test border1 so visualizer can place test predictions at the correct absolute time
+            # Test border1, for placing predictions in absolute time.
             np.save(folder_path + 'border1_test.npy', np.array([getattr(test_data, 'border1', 0)]))
             for split_flag in ['train', 'val']:
                 split_data, split_loader = self._get_data(flag=split_flag)
@@ -485,8 +441,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 self.model.eval()
                 with torch.no_grad():
                     for batch in split_loader:
-                        # batch is 5 elements from the microbiome loaders (5th = observed-row mask)
-                        # and 4 from every stock TSLib loader, so slice rather than unpack.
+                        # Microbiome loaders yield 5 elements (5th = row mask), stock loaders 4.
                         batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
                         batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
                         batch_x = batch_x.float().to(self.device)
@@ -510,13 +465,6 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 np.save(folder_path + f'input_y_{split_flag}.npy', split_y)
                 np.save(folder_path + f'border1_{split_flag}.npy', np.array([getattr(split_data, 'border1', 0)]))
 
-        # Figure generation disabled (see note above); rerun
-        # visualize_feature_abundance.py on the saved arrays when plots are needed.
-        # if getattr(self.args, 'save_arrays', 1):
-        #     try:
-        #         from visualize_feature_abundance import visualize as _visualize_feature_abundance
-        #         _visualize_feature_abundance(folder_path.rstrip('/'))
-        #     except Exception as e:
-        #         print(f"Warning: Feature abundance visualization failed: {e}")
+        # Figure generation disabled; run visualize_feature_abundance.py on the saved arrays.
 
         return

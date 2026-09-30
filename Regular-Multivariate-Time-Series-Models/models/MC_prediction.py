@@ -1,50 +1,10 @@
-# Time-Series-Library port of the graph-based dilated TCN from MC-prediction/main.py.
+# Time-Series-Library port of the graph-based dilated TCN from MC-prediction (main.py).
 #
-# This is the TSLib-native adaptation of the PyOmniTS MC_prediction model. The
-# graph-TCN encoder is identical; the differences are dictated by the TSLib /
-# regular-grid framework (see Forecasting/Irregular-Multivariate-Time-Series-Models/models/MC_prediction.py for
-# the IMTS variant):
-#
-#   - Interface: forward(x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None) -> Tensor
-#       returns a plain (B, pred_len, V) tensor (no dict). RevIN, denorm, simplex
-#       projection and masked-loss are all handled by exp_long_term_forecasting,
-#       not inside the model (same contract as models/MicroProphet.py).
-#   - Output head: fixed end_conv2 (pred_len channels), matching the ORIGINAL
-#       MC-prediction create_graph_model exactly. The PyOmniTS irregular
-#       mc_use_y_mark timestamp-query decoder is intentionally dropped: TSLib's
-#       y_mark holds calendar time-features, not normalized continuous query-times,
-#       and TSLib evaluation is regular-grid + NaN-mask (the original's regime).
-#   - Temporal padding: the ORIGINAL scheme — the input is zero-padded ONCE at the
-#       front up to the receptive field, then every dilated conv is 'valid'
-#       (main.py:133-136). The time axis therefore shrinks by receptive_field-1,
-#       and only positions that have seen a full receptive field survive to the
-#       time-aggregation head (mean over the time axis ≡ TF reduce_mean(axis=-2)).
-#       Verified: with the original Keras weights transferred in, this file
-#       reproduces create_graph_model to max|diff| = 1.8e-07.
-#   - Loss: select with --loss bray_curtis (utils/losses.bray_curtis_loss is
-#       algebraically equivalent to MC-prediction/bray_curtis.py).
-#
-# Modes (configs.mc_cluster_mode / configs.individual):
-#   joint (default, individual=False, no cluster mode):
-#       one model over all enc_in features; (V×V) adjacency from
-#       --mc_graph_matrix_path, else learned by graphical lasso (see below).
-#   individual=True:
-#       each feature processed independently (reshape to (B*V, T, 1)); 1×1 graph.
-#   mc_cluster_mode='abund':
-#       enc_in split into n_per_group-feature clusters by column order, each an
-#       independent _ClusterTCN with its own learned within-cluster adjacency
-#       (mirrors the original find_best_graph per-cluster training loop).
-#
-# Adjacency (--mc_graph_source, default 'train'):
-#   The original learns the graph with GraphicalLasso(alpha=0.01) on the
-#   standardized series, takes the precision matrix, adds 2*diag(diag) and
-#   symmetrically normalizes it (main.py:203-217) — for EVERY cluster type,
-#   'abund' included. Only a 1-feature cluster gets a ones matrix.
-#   DEVIATION FROM THE ORIGINAL, deliberate: the original fits this on
-#   `data.all`, i.e. the FULL series including val/test. We default to
-#   'train' (training rows only) to keep the benchmark leakage-free;
-#   --mc_graph_source all reproduces the original's full-series behaviour and
-#   'none' restores the earlier identity/ones placeholders.
+# Returns a (B, pred_len, V) tensor; RevIN, simplex projection and the loss are handled
+# by exp_long_term_forecasting. The output head and padding follow the original
+# create_graph_model. Modes: joint (default), individual=True, or mc_cluster_mode='abund'.
+# The adjacency is learned by graphical lasso on the training rows only
+# (--mc_graph_source train); 'all' reproduces the original's full-series fit.
 
 import numpy as np
 
@@ -55,20 +15,15 @@ from torch import Tensor
 
 
 
-# ---------------------------------------------------------------------------
-# Graph learning (MC-prediction/main.py::find_best_graph, lines 203-217)
-# ---------------------------------------------------------------------------
+# Graph learning (MC-prediction/main.py::find_best_graph)
 
 GRAPH_SPARSITY = 0.01   # main.py:29 graph_sparsity
 
 
 def build_graph_matrix(x: np.ndarray, alpha: float = GRAPH_SPARSITY) -> np.ndarray:
-    """Learn a (V, V) adjacency from a (T, V) series, exactly as the original does.
+    """Learn a (V, V) adjacency from a (T, V) series as the original does (NaN rows dropped).
 
-    Standardize -> GraphicalLasso precision (EmpiricalCovariance on failure)
-    -> add 2*diag(diag) -> symmetric normalization D^-1/2 A D^-1/2.
-    Rows containing NaN are dropped first (the original never sees NaN; the
-    TSLib microbiome loaders can, depending on --impute).
+    Standardise -> GraphicalLasso precision -> + 2*diag -> D^-1/2 A D^-1/2.
     """
     from sklearn import preprocessing
     from sklearn.covariance import EmpiricalCovariance, GraphicalLasso
@@ -99,8 +54,7 @@ def build_graph_matrix(x: np.ndarray, alpha: float = GRAPH_SPARSITY) -> np.ndarr
     d = np.array(adj_mx.sum(1))
     with np.errstate(divide='ignore', invalid='ignore'):
         d_inv = np.power(d, -0.5).flatten()
-    # Original guards only isinf; a negative row sum makes np.power return NaN and
-    # poisons the whole matrix, so zero those out too.
+    # Zero non-finite entries too (a negative row sum gives NaN).
     d_inv[~np.isfinite(d_inv)] = 0.
     d_mat_inv = np.diag(d_inv)
     return d_mat_inv.dot(adj_mx).dot(d_mat_inv).astype(np.float32)
@@ -117,9 +71,7 @@ def _receptive_field(n_blocks: int, n_layers: int, kernel_size: int) -> int:
     return rf
 
 
-# ---------------------------------------------------------------------------
 # Graph / channel-projection building blocks
-# ---------------------------------------------------------------------------
 
 class nconv(nn.Module):
     """Graph convolution via einsum.  x: (B, C, V, T) | A: (V, V) -> (B, C, V, T)"""
@@ -138,8 +90,7 @@ class linear(nn.Module):
 
 
 class gcn(nn.Module):
-    """Multi-hop graph conv block: concat [x, A·x, A²·x ...] -> 1×1 proj + dropout.
-    order=1 -> (1+1)*c_in input channels (matches original TF gcn order=1)."""
+    """Multi-hop graph conv: concat [x, A x, A^2 x, ...] -> 1x1 projection + dropout."""
     def __init__(self, c_in: int, c_out: int, dropout: float, order: int = 1):
         super().__init__()
         self.mlp     = linear((order + 1) * c_in, c_out)
@@ -156,18 +107,10 @@ class gcn(nn.Module):
         return self.dropout(self.mlp(torch.cat(out, dim=1)))
 
 
-# ---------------------------------------------------------------------------
-# Independent TCN sub-model for one abundance cluster (abund mode)
-# ---------------------------------------------------------------------------
+# Independent TCN for one abundance cluster (abund mode)
 
 class _ClusterTCN(nn.Module):
-    """Full dilated TCN for a single abundance cluster of n_features features.
-
-    Replicates the original per-cluster training loop in
-    MC-prediction/main.py::find_best_graph(). Adjacency comes from
-    build_graph_matrix() on the cluster's columns; a ones matrix is used only
-    as a fallback (or for a 1-feature cluster, as in the original).
-    """
+    """Dilated TCN for one abundance cluster, with its own learned adjacency."""
 
     def __init__(
         self,
@@ -261,27 +204,14 @@ class _ClusterTCN(nn.Module):
         return out
 
 
-# ---------------------------------------------------------------------------
 # Main model (TSLib interface)
-# ---------------------------------------------------------------------------
 
 class Model(nn.Module):
-    """Graph-based dilated TCN for multivariate microbiome time series (TSLib port).
+    """Graph-based dilated TCN for microbiome forecasting (TSLib port).
 
-    Forecasting only. Configs (all standard TSLib args unless noted):
-        task_name, seq_len, pred_len, enc_in, d_model (residual channels),
-        e_layers (blocks), dropout, features ('M'/'MS'), individual.
-    MC-prediction specific (read via getattr with defaults; add to run.py):
-        kernel_size (3), n_layers (2), mc_gcn_order (1),
-        mc_cluster_mode (None | 'abund'), n_per_group (5),
-        mc_graph_matrix_path (None), mc_use_timestamps (0),
-        mc_graph_source ('train' | 'all' | 'none').
-    Normalisation is the experiment loop's canonical RevIN (--revin); this model
-    applies none of its own.
-
-    The series used to learn the adjacency is handed over by
-    exp_long_term_forecasting._build_model as configs.mc_graph_train_data,
-    a (T, V) array over all enc_in features.
+    MC-prediction options (getattr defaults): kernel_size, n_layers, mc_gcn_order,
+    mc_cluster_mode, n_per_group, mc_graph_matrix_path, mc_use_timestamps,
+    mc_graph_source. The adjacency is learned from configs.mc_graph_train_data (T, V).
     """
 
     def __init__(self, configs):
@@ -341,8 +271,7 @@ class Model(nn.Module):
                 self.cluster_indices.append(list(range(start, start + sz)))
                 start += sz
 
-            # Per-cluster adjacency, as in find_best_graph: an explicit override
-            # wins, otherwise learn one per cluster from its own columns.
+            # Per-cluster adjacency: explicit override, else learned from the cluster's columns.
             adj_matrices = getattr(configs, 'mc_cluster_adj_matrices', None)
             if adj_matrices is None and graph_data is not None:
                 adj_matrices = [build_graph_matrix(np.asarray(graph_data)[:, idx])

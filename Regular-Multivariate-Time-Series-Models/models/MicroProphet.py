@@ -34,28 +34,11 @@ class FlattenHead(nn.Module):
 
 
 class Model(nn.Module):
-    """
-    MicroProphet: PatchTST-based transformer tuned for microbiome time-series forecasting.
-    Uses microbiome-specific defaults: patch_len=3, stride=1, d_model=64, n_heads=4,
-    e_layers=3, d_ff=256 — matching the original MicroProphet HuggingFace configuration
-    (microprophet/src/run.py:31-43; its 'nhead': 4 is not a PatchTSTConfig field, but
-    num_attention_heads defaults to 4 anyway, so 4 heads is correct).
+    """MicroProphet: TSLib PatchTST with MicroProphet's defaults and no patch masking.
 
-    NO patch masking. The original sets 'do_mask_input': True, but
-    PatchTSTForPrediction.__init__ overrides it — "Setting `do_mask_input` parameter
-    to False" (modeling_patchtst.py:1626-1628, transformers>=4.49) — so the original
-    never masks, in training or inference.
-
-    Backbone is TSLib's PatchTST, which differs from HuggingFace's in ways this port
-    does not reproduce: mean-pooled vs flattened prediction head, post-norm LayerNorm
-    vs pre-norm BatchNorm, ReplicationPad1d adding an 11th patch, and unscaled sincos
-    positional encoding.
-
-    Output wrapping (softmax over features, RevIN denormalization, simplex projection,
-    and hence the original's final F.relu at run.py:86) is handled by
-    exp/exp_long_term_forecasting.py, not here.
-
-    Reference: MicroProphet (microprophet/src/run.py)
+    Defaults: patch_len=3, stride=1, d_model=64, n_heads=4, e_layers=3, d_ff=256.
+    The TSLib backbone differs from HuggingFace's PatchTST (head, norm, padding,
+    positional encoding).
     """
 
     def __init__(self, configs, patch_len=3, stride=1):
