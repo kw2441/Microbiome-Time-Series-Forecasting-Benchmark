@@ -17,10 +17,9 @@ evaluates four families of forecasting methods:
 - **Zero-shot foundation models** (Chronos-2, Moirai-2, TiRex, TimesFM-2.5) read the
   same regular grid with missing timepoints left as NaN, and are never trained on
   these data. They also run through the **Time-Series-Library** fork.
-- **Baselines**: the learning-free MeanForecast, LastValue and SeasonalNaive, computed
-  during results analysis in each fork (`compute_baselines.py`, with
-  `analyze_results.py` filling in any missing pairs), plus a per-taxon ARMA model in
-  the PyOmniTS fork (`compute_arma.py`).
+- **Baselines**: the learning-free MeanForecast, LastValue and SeasonalNaive
+  (`compute_baselines.py` in each fork), plus a per-taxon ARMA model in the PyOmniTS
+  fork (`compute_arma.py`).
 
 ## Repository layout
 
@@ -28,9 +27,15 @@ evaluates four families of forecasting methods:
 |---|---|
 | `Irregular-Multivariate-Time-Series-Models/` | IMTS methods and the ARMA baseline; fork of PyOmniTS (see *Attribution*) |
 | `Regular-Multivariate-Time-Series-Models/` | MTS methods and zero-shot foundation models; fork of Time-Series-Library (see *Attribution*) |
-| `Data/` | The four microbiome datasets and their preprocessing scripts (see *Data*) |
+| `analysis/` | Per-setting Bray-Curtis scores of every method (see *Analysis*) |
+| `Data/` | The four preprocessed microbiome datasets (see *Data*) |
 
 ## Key design decisions
+
+**Compositional validity.** Inputs are renormalized to the simplex, and every forecast
+passes through a clip-and-renormalize projection (`utils/simplex.py`). Trained models
+learn through it end-to-end under a Bray-Curtis loss (`--loss bray_curtis`); zero-shot
+forecasts receive it post hoc.
 
 **Observation-anchored forecasting instances.** Every observed timepoint opens an input
 window spanning T_in (`--seq_len`, in the dataset's own time unit); the forecast origin
@@ -38,50 +43,15 @@ is the end of that window, and the targets are the next h observed timepoints af
 (`--pred_len`). Instances are split chronologically 80/10/10, so every family is scored
 on the same observed targets and never on an imputed value.
 
-**Compositional validity.** Inputs are renormalized to the simplex, and every forecast
-passes through a clip-and-renormalize projection (`utils/simplex.py`). Trained models
-learn through it end-to-end under a Bray-Curtis loss (`--loss bray_curtis`); zero-shot
-forecasts receive it post hoc.
-
-**Mask-aware RevIN (`--mask_revin`).** Statistics come from observed grid points only,
-and unobserved points are zeroed in normalized space, so the `--impute` fill never
-reaches the model. `tests/test_fill_invariance.py` asserts this bitwise. Ported from
-the `MaskedRevIN` in
-[decisionintelligence/TFMixer](https://github.com/decisionintelligence/TFMixer)
-(ICML'26), except that imputed positions are re-zeroed, because the MTS methods here
-cannot re-mask them downstream.
-
-**Missing timepoints for zero-shot models.** Zero-shot foundation models run no RevIN,
-so they receive NaN at missing timepoints (`--impute none`) and apply their own
-handling (Chronos-2, TiRex and Moirai-2 read an observation mask, Moirai-2 also imputes a
-causal mean, and TimesFM-2.5 interpolates). Moirai-2's released `predict()` applies that
-imputation along the wrong array axis and sets every gap to zero, so the wrapper imputes
-each series itself (`models/Moirai.py`).
-
-**Target-aligned zero-shot scoring (`--zs_align_targets`, on by default).** The targets
-are observations, which on a sparse grid can lie many grid steps past the window. A
-zero-shot model therefore forecasts along the grid out to the furthest target and each
-target is read at its own grid offset (`exp/_zs_align.py`), the rule ARMA also follows
-(`compute_arma.py`). Trained MTS models instead emit h compositions scored in order
-against the next h observations.
-
 ## Analysis
 
-`analysis/` holds the per-setting scores and the statistics the paper reports. A setting
-is `series|T_in|h`; it is admissible when h is no larger than the median number of
-observed rows in the training windows.
+`analysis/` holds the per-setting scores. A setting is `series|T_in|h`; it is admissible
+when h is no larger than the median number of observed rows in the training windows.
 
 | File | Contents |
 |---|---|
 | `score_matrix_braycurtis.csv` | Bray-Curtis dissimilarity (mean over seeds), 33 methods × 111 admissible settings |
 | `score_matrix_braycurtis_genus_species.csv` | The same for the 16 limony Genus and Species settings, reported separately |
-| `score_matrix_seed_sd.csv` | Seed-to-seed standard deviation of each five-seed cell |
-| `score_matrix_n_runs.csv` | Number of runs (seeds) per cell |
-| `settings.csv` | All 123 designed settings, with training windows, median observed rows and admissibility |
-| `method_families.csv` | Family of each method |
-| `method_summary.csv` | Per-method rank, rank percentile and win rates against MeanForecast and ARMA |
-| `series_summary.csv` | Per-series errors of MeanForecast and GRU-D, and the field median |
-| `benchmark_statistics.csv` | The statistics reported in the paper |
 
 ## Data
 
@@ -125,19 +95,7 @@ sbatch Irregular-Multivariate-Time-Series-Models/scripts/<Model>/<series>_RelAbu
 # ARMA baseline
 sbatch Irregular-Multivariate-Time-Series-Models/scripts/ARMA/run_arma_baseline.sh
 ```
-
-The `_mrevin1` script matrix is generated from the `_revin1` scripts by
-`Regular-Multivariate-Time-Series-Models/scripts/microbiome/make_mrevin_scripts.py`
-(supports `--dry-run`), so the two variants provably share every hyperparameter, sweep
-and resource request.
-
-Aggregate and plot with `analyze_results.py` in either fork. The test suites under
-`Regular-Multivariate-Time-Series-Models/tests/` run without SLURM, and print `SKIP`
-when their dataset is not under `DATA_ROOT`:>
-
-```bash
-<python Regular-Multivariate-Time-Series-Models/tests/test_eastsound_grid.py>
-``` -->
+-->
 
 ## Attribution
 

@@ -228,5 +228,4 @@ nano test_<NewModel>_<Dataset>_<Config>.sh
 ## Additional Resources
 
 - **Original Script**: `Autoformer_Kingdom_Limony_Masked_CLR.sh`
-- **Data Loader Documentation**: `$BENCHMARK_ROOT/Regular-Multivariate-Time-Series-Models/data_provider/MICRO_LOADER_README.md`
 - **Model Documentation**: Check the Regular-Multivariate-Time-Series-Models documentation

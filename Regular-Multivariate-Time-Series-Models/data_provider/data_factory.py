@@ -1,5 +1,5 @@
-from data_provider.data_loader import Dataset_ETT_hour, Dataset_ETT_minute, Dataset_Custom, Dataset_M4, PSMSegLoader, \
-    MSLSegLoader, SMAPSegLoader, SMDSegLoader, SWATSegLoader, UEAloader
+# Adapted from https://github.com/thuml/Time-Series-Library (f56ef6d)
+from data_provider.data_loader import Dataset_ETT_hour, Dataset_ETT_minute, Dataset_Custom
 from data_provider.micro_loader import (
     Dataset_EastSound,
     Dataset_SPOT,
@@ -8,7 +8,6 @@ from data_provider.micro_loader import (
     Dataset_MC_Microbiome,
     Dataset_Chrismas,
 )
-from data_provider.uea import collate_fn
 from torch.utils.data import DataLoader
 
 data_dict = {
@@ -17,13 +16,6 @@ data_dict = {
     'ETTm1': Dataset_ETT_minute,
     'ETTm2': Dataset_ETT_minute,
     'custom': Dataset_Custom,
-    'm4': Dataset_M4,
-    'PSM': PSMSegLoader,
-    'MSL': MSLSegLoader,
-    'SMAP': SMAPSegLoader,
-    'SMD': SMDSegLoader,
-    'SWAT': SWATSegLoader,
-    'UEA': UEAloader,
     'EastSound': Dataset_EastSound,
     'SPOT': Dataset_SPOT,
     'Limony': Dataset_Limony,
@@ -42,79 +34,42 @@ def data_provider(args, flag):
     batch_size = args.batch_size
     freq = args.freq
 
-    if args.task_name == 'anomaly_detection':
-        drop_last = False
+    # Check if the dataset supports use_clr / impute parameters
+    if args.data in ['EastSound', 'SPOT', 'Limony', 'MovingQiita', 'MC_Microbiome', 'Chrismas']:
+        use_clr = getattr(args, 'use_clr', True)
+        impute  = getattr(args, 'impute', 'forward_fill')
         data_set = Data(
             args = args,
             root_path=args.root_path,
-            win_size=args.seq_len,
+            data_path=args.data_path,
             flag=flag,
+            size=[args.seq_len, args.label_len, args.pred_len],
+            features=args.features,
+            target=args.target,
+            timeenc=timeenc,
+            freq=freq,
+            seasonal_patterns=args.seasonal_patterns,
+            use_clr=use_clr,
+            impute=impute,
         )
-        print(flag, len(data_set))
-        data_loader = DataLoader(
-            data_set,
-            batch_size=batch_size,
-            shuffle=shuffle_flag,
-            num_workers=args.num_workers,
-            drop_last=drop_last)
-        return data_set, data_loader
-    elif args.task_name == 'classification':
-        drop_last = False
-        data_set = Data(
-            args = args,
-            root_path=args.root_path,
-            flag=flag,
-        )
-
-        data_loader = DataLoader(
-            data_set,
-            batch_size=batch_size,
-            shuffle=shuffle_flag,
-            num_workers=args.num_workers,
-            drop_last=drop_last,
-            collate_fn=lambda x: collate_fn(x, max_len=args.seq_len)
-        )
-        return data_set, data_loader
     else:
-        if args.data == 'm4':
-            drop_last = False
-
-        # Check if the dataset supports use_clr / impute parameters
-        if args.data in ['EastSound', 'SPOT', 'Limony', 'MovingQiita', 'MC_Microbiome', 'Chrismas']:
-            use_clr = getattr(args, 'use_clr', True)
-            impute  = getattr(args, 'impute', 'forward_fill')
-            data_set = Data(
-                args = args,
-                root_path=args.root_path,
-                data_path=args.data_path,
-                flag=flag,
-                size=[args.seq_len, args.label_len, args.pred_len],
-                features=args.features,
-                target=args.target,
-                timeenc=timeenc,
-                freq=freq,
-                seasonal_patterns=args.seasonal_patterns,
-                use_clr=use_clr,
-                impute=impute,
-            )
-        else:
-            data_set = Data(
-                args = args,
-                root_path=args.root_path,
-                data_path=args.data_path,
-                flag=flag,
-                size=[args.seq_len, args.label_len, args.pred_len],
-                features=args.features,
-                target=args.target,
-                timeenc=timeenc,
-                freq=freq,
-                seasonal_patterns=args.seasonal_patterns
-            )
-        print(flag, len(data_set))
-        data_loader = DataLoader(
-            data_set,
-            batch_size=batch_size,
-            shuffle=shuffle_flag,
-            num_workers=args.num_workers,
-            drop_last=drop_last)
-        return data_set, data_loader
+        data_set = Data(
+            args = args,
+            root_path=args.root_path,
+            data_path=args.data_path,
+            flag=flag,
+            size=[args.seq_len, args.label_len, args.pred_len],
+            features=args.features,
+            target=args.target,
+            timeenc=timeenc,
+            freq=freq,
+            seasonal_patterns=args.seasonal_patterns
+        )
+    print(flag, len(data_set))
+    data_loader = DataLoader(
+        data_set,
+        batch_size=batch_size,
+        shuffle=shuffle_flag,
+        num_workers=args.num_workers,
+        drop_last=drop_last)
+    return data_set, data_loader

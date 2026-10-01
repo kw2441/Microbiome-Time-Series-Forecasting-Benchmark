@@ -2,7 +2,7 @@
 (dataset_name, seq_pred) under storage/results.
 
 Results go to storage/results/{top_dataset}/{baseline}/{baseline}_{dataset}/{seq_pred}/
-best_baseline/iter0/, which analyze_results.py picks up with best_only=True.
+best_baseline/iter0/.
 
 Usage: python compute_baselines.py [--results-dir PATH] [--datasets d1 d2 ...]
 """
@@ -23,7 +23,6 @@ sys.path.insert(0, str(Path(__file__).parent))
 from utils.metrics import metric as compute_metrics
 from utils.tools import simplex_project_np
 
-# Must match _EVAL_TAG_RE in analyze_results.py.
 _EVAL_TAG = 'eval_loss_bray_curtis_softmax0_simplexproj1'
 
 
@@ -473,7 +472,6 @@ def _write_baseline_eval(
         out_pl = pred_len_override if pred_len_override is not None else src_cfg_tmp.get("pred_len", seq_pred.split("_")[-1])
         out_seq_pred = f"{out_sl}_{out_pl}"
 
-    # 'best_baseline' so analyze_results.py includes baselines with best_only=True.
     out_iter_dir = (
         results_dir
         / top_dataset

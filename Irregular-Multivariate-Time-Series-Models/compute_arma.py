@@ -38,7 +38,6 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 warnings.filterwarnings("ignore")
 
-# Must match _EVAL_TAG_RE in analyze_results.py.
 _EVAL_TAG = 'eval_loss_bray_curtis_softmax0_simplexproj1'
 
 # Run directory name under {seq_pred}/.

@@ -1,3 +1,4 @@
+# Adapted from https://github.com/Ladbaby/PyOmniTS (2309da3)
 import torch
 import torch.nn as nn
 from torch import Tensor

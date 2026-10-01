@@ -1,4 +1,4 @@
-# Code from: https://github.com/Ladbaby/PyOmniTS
+# Adapted from https://github.com/Ladbaby/PyOmniTS (2309da3)
 import argparse
 from dataclasses import asdict
 from pathlib import Path

@@ -1,3 +1,4 @@
+# Adapted from https://github.com/thuml/Time-Series-Library (f56ef6d)
 import torch
 import torch.nn as nn
 

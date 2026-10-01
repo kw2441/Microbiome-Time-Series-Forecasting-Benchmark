@@ -3,7 +3,9 @@ tqdm
 ptflops # for --test_flop
 accelerate # parallel training
 coloredlogs # logging
-statsmodels # ARMA baseline (compute_arma.py)
+pyyaml # configs
+requests # utils/tools.py
+statsmodels>=0.14.6 # ARMA baseline (compute_arma.py); 0.14.5 breaks on pandas 3
 joblib # ARMA baseline: parallel fitting across taxa
 
 # optional

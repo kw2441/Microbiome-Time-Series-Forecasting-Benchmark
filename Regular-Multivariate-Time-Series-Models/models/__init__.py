@@ -1,3 +1,4 @@
+# Adapted from https://github.com/thuml/Time-Series-Library (f56ef6d)
 # Core models with stable dependencies
 from . import Autoformer, Transformer, TimesNet, Nonstationary_Transformer
 from . import DLinear, FEDformer, PatchTST, Crossformer, iTransformer

@@ -1,4 +1,4 @@
-# Code from: https://github.com/Ladbaby/PyOmniTS
+# Adapted from https://github.com/Ladbaby/PyOmniTS (2309da3)
 import math
 
 import numpy as np

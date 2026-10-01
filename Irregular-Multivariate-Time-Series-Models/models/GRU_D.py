@@ -1,4 +1,4 @@
-# Code from: https://github.com/Ladbaby/PyOmniTS
+# Adapted from https://github.com/Ladbaby/PyOmniTS (2309da3)
 # Created by Wenjie Du <wenjay.du@gmail.com>
 # License: BSD-3-Clause
 
