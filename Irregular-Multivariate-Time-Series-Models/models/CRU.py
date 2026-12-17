@@ -29,6 +29,7 @@ from layers.CRU.CRUCell import var_activation
 from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
+from utils.patch_edges import padding_at_last_observation
 
 
 class Model(CRU):
@@ -88,11 +89,16 @@ class Model(CRU):
         if self.use_divmean:
             x = self.divmean_layer(x, "norm", x_mask)
 
+        # Padding rows hold no observation; they take the time of the last one.
+        if not getattr(self.configs, "input_grid", 0):
+            x_mark = padding_at_last_observation(x_mark[:, :, 0], x_mask).unsqueeze(-1)
+
         if self.configs.task_name in ["short_term_forecast", "long_term_forecast"]:
             x_padding = torch.zeros_like(y)
             x = torch.cat([x, x_padding], dim=1)
             x_mark = torch.cat([x_mark, y_mark], dim=1)[:, :, 0]
-            x_mask = torch.cat([x_mask, y_mask], dim=1)[:, :, 0].bool()
+            # Query times are not observed: the filter only predicts there.
+            x_mask = torch.cat([x_mask, torch.zeros_like(y_mask)], dim=1)[:, :, 0].bool()
         elif self.configs.task_name in ["imputation"]:
             x_mark = x_mark[:, :, 0]
             x_mask = x_mask[:, :, 0].bool()

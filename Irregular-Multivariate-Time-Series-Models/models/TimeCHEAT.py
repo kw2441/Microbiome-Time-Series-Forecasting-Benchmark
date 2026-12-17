@@ -54,11 +54,12 @@ class Model(nn.Module):
         self.n_layers = n_layers
 
         self.n_patches = n_patches
-        self.register_buffer('patch_range', torch.linspace(0, self.seq_len, self.n_patches + 1))
+        # Patches of equal duration tile the input window. Each window has its own time rescaling, so the
+        # patch edges come with the batch (x_edges, utils/patch_edges.py).
         if ref_points % self.n_patches != 0:
             logger.error(f"--mtan_num_ref_points {ref_points} should be divisible by n_patches {self.n_patches}", stack_info=True)
             exit(1)
-        self.register_buffer('ref_points', torch.linspace(0, self.seq_len, ref_points))
+        self.register_buffer('ref_points', torch.linspace(0, 1, ref_points))   # x end of the input window
         self.ref_points = self.ref_points.reshape(n_patches, -1)
 
         # graph patch
@@ -96,12 +97,15 @@ class Model(nn.Module):
         self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
         self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
-    def _split_patch(self, data, mask, time, i_patch):
-        start, end, ref_points = self.patch_range[i_patch], self.patch_range[i_patch + 1], self.ref_points[i_patch].to(data.device)
+    def _split_patch(self, data, mask, time, i_patch, edges):
+        # edges: (batch, n_patches), upper patch edges of each window; ref_points: (batch, points per patch)
+        start = edges[:, i_patch - 1:i_patch] if i_patch > 0 else torch.zeros_like(edges[:, :1])
+        end = edges[:, i_patch:i_patch + 1]
+        ref_points = self.ref_points[i_patch].to(data.device).unsqueeze(0) * edges[:, -1:]
         time_mask = torch.logical_and(torch.logical_and(time >= start, time <= end), mask.sum(-1) > 0)
         num_observed = time_mask.sum(1).long()
 
-        n_ref_points = ref_points.size(0)
+        n_ref_points = ref_points.size(1)
         patch = torch.zeros(data.size(0), num_observed.max() + n_ref_points, self.dim, device=data.device)
         patch_mask, patch_time = torch.zeros_like(patch), torch.zeros(patch.size(0), patch.size(1), device=data.device)
         rp_mask, indices = torch.zeros_like(patch_mask), torch.arange(patch.size(1)).to(data.device)
@@ -111,7 +115,7 @@ class Model(nn.Module):
             patch_time[i, :num_observed[i]] = time[i, time_mask[i]]
 
             # insert ref points
-            patch_time[i, num_observed[i]: num_observed[i] + n_ref_points] = ref_points
+            patch_time[i, num_observed[i]: num_observed[i] + n_ref_points] = ref_points[i]
             sorted_index = torch.cat([torch.argsort(patch_time[i, :num_observed[i] + n_ref_points]), indices[num_observed[i] + n_ref_points:]])
             patch_mask[i] = patch_mask[i, sorted_index]
             patch[i] = patch[i, sorted_index]
@@ -125,14 +129,15 @@ class Model(nn.Module):
         self,
         vals: Tensor,
         mask: Tensor,
-        time: Tensor
+        time: Tensor,
+        edges: Tensor
     ):
         # vals, mask, time = data[..., :self.dim], data[..., self.dim:-1], data[..., -1]
 
         # encoder
         repr_patch = []
         for i_patch in range(self.n_patches):
-            v, m, t, rp_m = self._split_patch(vals, mask, time, i_patch)
+            v, m, t, rp_m = self._split_patch(vals, mask, time, i_patch, edges)
 
             v = v * m
             context_mask = m + rp_m
@@ -163,6 +168,7 @@ class Model(nn.Module):
         y_mark: Tensor | None = None,
         y_mask: Tensor | None = None,
         y_class: Tensor | None = None,
+        x_edges: Tensor | None = None,
         **kwargs
     ):
         # BEGIN adaptor
@@ -187,6 +193,9 @@ class Model(nn.Module):
 
         x_mark = x_mark[:, :, 0]
         y_mark = y_mark[:, :, 0]
+        if x_edges is None:   # datasets without per-window edges: timestamps in steps / (seq_len + pred_len)
+            end = self.configs.seq_len / (self.configs.seq_len + self.configs.pred_len)
+            x_edges = torch.linspace(0, end, self.n_patches + 1, device=x.device)[1:].unsqueeze(0).expand(BATCH_SIZE, -1)
         # END adaptor
 
         if self.use_divmean:
@@ -194,7 +203,8 @@ class Model(nn.Module):
         embedding, repr_var = self.embedding(
             vals=x,
             mask=x_mask,
-            time=x_mark
+            time=x_mark,
+            edges=x_edges
         )
 
         if self.ds in ['classification']:

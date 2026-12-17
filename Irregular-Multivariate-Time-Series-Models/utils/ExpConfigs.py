@@ -122,6 +122,10 @@ class ExpConfigs:
     revin: int
     revin_affine: int
     purge_split: int
+    split_gap: int
+    time_scale: str
+    query_times: str
+    input_grid: int
     use_norm: int
     scale_factor: int
     top_k: int = field(metadata={"sweep": [3, 5]})

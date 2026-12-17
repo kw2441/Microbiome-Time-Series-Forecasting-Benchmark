@@ -157,7 +157,8 @@ if __name__ == '__main__':
                              'timesteps only, and force unobserved timesteps to 0 in normalised '
                              'space (== mean-fill in data space), so the --impute fill value '
                              'never reaches the model. Requires --revin 1 and a microbiome '
-                             'dataset; 0=off 1=on. Additive: --revin 1 alone is unchanged.')
+                             'dataset; 0=off 1=on. 2=observed-timestep statistics only: unobserved '
+                             'timesteps keep their --impute value, so the fill reaches the model.')
     parser.add_argument('--save_arrays', type=int, default=1, help='save pred/true/input npy arrays after testing; True 1 False 0')
     parser.add_argument('--save_split_arrays', type=int, default=0, help='also save train/val split predictions after testing; True 1 False 0')
     parser.add_argument('--purge_split', type=int, default=0,
@@ -165,6 +166,11 @@ if __name__ == '__main__':
                              'first test target, so no observation is both a training target and a '
                              'test target (data_provider/micro_loader.py::compute_anchored_windows). '
                              'Test and validation windows are unchanged. 0=off 1=on.')
+    parser.add_argument('--split_gap', type=int, default=0,
+                        help='microbiome loaders: gapped split (micro_loader.py::gap_split_positions); '
+                             'test windows unchanged, validation and training end before the first '
+                             'target of the next block, so no observation is a target in two splits. '
+                             'Subsumes --purge_split. 0=off 1=on (benchmark).')
     parser.add_argument('--zs_align_targets', type=int, default=1,
                         help='zero_shot_forecast on the microbiome loaders: forecast out to the grid '
                              'offset of the furthest target and score each target at its own offset, '
@@ -172,6 +178,10 @@ if __name__ == '__main__':
                              'Targets are observations, so on a sparse grid (limony, 93%% '
                              'missing) step k and target k can be weeks apart. 1=on (default), '
                              '0=the pre-2026-09-23 behaviour.')
+    parser.add_argument('--target_time', type=int, default=0,
+                        help='trained models on the microbiome loaders: also give the model the time '
+                             'of each target, in units of the input window (layers/TargetTime.py). '
+                             '0=off 1=on (benchmark).')
     parser.add_argument('--down_sampling_layers', type=int, default=0, help='num of down sampling layers')
     parser.add_argument('--down_sampling_window', type=int, default=1, help='down sampling window size')
     parser.add_argument('--down_sampling_method', type=str, default=None,
@@ -271,6 +281,8 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
 
+    if args.mask_revin not in (0, 1, 2):
+        parser.error(f'--mask_revin must be 0, 1 or 2 (got {args.mask_revin}).')
     if args.mask_revin:
         # Only the microbiome loaders emit an observation mask (micro_loader.row_mask).
         _MASK_AWARE_DATA = {'EastSound', 'SPOT', 'Limony', 'MovingQiita',

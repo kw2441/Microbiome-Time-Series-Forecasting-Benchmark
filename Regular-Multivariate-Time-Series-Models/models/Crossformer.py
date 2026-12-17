@@ -6,6 +6,7 @@ from layers.Crossformer_EncDec import scale_block, Encoder, Decoder, DecoderLaye
 from layers.Embed import PatchEmbedding
 from layers.SelfAttention_Family import AttentionLayer, FullAttention, TwoStageAttentionLayer
 from models.PatchTST import FlattenHead
+from layers.TargetTime import TargetTimeSegmentEmbedding, target_time_enabled, require_target_time
 
 
 from math import ceil
@@ -77,9 +78,13 @@ class Model(nn.Module):
             self.projection = nn.Linear(
                 self.head_nf * configs.enc_in, configs.num_class)
 
+        # --target_time 1 (layers/TargetTime.py): tau embedded in the decoder's segment queries;
+        # the leading pad_out_len - pred_len steps, which forward() cuts off, get tau = 0.
+        self.target_time = target_time_enabled(configs)
+        if self.target_time and self.task_name in ('long_term_forecast', 'short_term_forecast'):
+            self.tt_emb = TargetTimeSegmentEmbedding(self.seg_len, configs.d_model)
 
-
-    def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
+    def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec, target_time=None):
         # embedding
         x_enc, n_vars = self.enc_value_embedding(x_enc.permute(0, 2, 1))
         x_enc = rearrange(x_enc, '(b d) seg_num d_model -> b d seg_num d_model', d = n_vars)
@@ -88,6 +93,9 @@ class Model(nn.Module):
         enc_out, attns = self.encoder(x_enc)
 
         dec_in = repeat(self.dec_pos_embedding, 'b ts_d l d -> (repeat b) ts_d l d', repeat=x_enc.shape[0])
+        if require_target_time(self, target_time):
+            tau = F.pad(target_time, (self.pad_out_len - self.pred_len, 0))  # (B, pad_out_len)
+            dec_in = dec_in + self.tt_emb(tau).unsqueeze(1).to(dec_in.dtype)  # over ts_d
         dec_out = self.decoder(dec_in, enc_out)
         return dec_out
 
@@ -129,9 +137,9 @@ class Model(nn.Module):
         output = self.projection(output)
         return output
 
-    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
+    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None, target_time=None):
         if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
-            dec_out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec)
+            dec_out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec, target_time)
             return dec_out[:, -self.pred_len:, :]  # [B, L, D]
         if self.task_name == 'imputation':
             dec_out = self.imputation(x_enc, x_mark_enc, x_dec, x_mark_dec, mask)

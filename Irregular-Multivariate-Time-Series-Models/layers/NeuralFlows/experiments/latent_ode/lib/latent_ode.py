@@ -65,8 +65,6 @@ class LatentODE(VAE_Baseline):
         # sol_y shape [n_traj_samples, n_samples, n_timepoints, n_latents]
         initial_state = first_point_enc_aug.unsqueeze(-2)
         sol_y = self.diffeq_solver(initial_state, time_steps_to_predict.unsqueeze(0))
-        # recover missing first dimension
-        sol_y = repeat(sol_y, "B L D -> N B L D", N=initial_state.shape[0])
 
         if self.use_poisson_proc:
             sol_y, log_lambda_y, int_lambda, _ = self.diffeq_solver.ode_func.extract_poisson_rate(sol_y)

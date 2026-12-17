@@ -101,6 +101,9 @@ class Exp_Main(Exp_Basic):
     def _revin_norm_batch(self, batch: dict) -> dict:
         """Normalize batch['x'] (and batch['y']) with experiment-level MaskedRevIN."""
         x_norm = self.revin_layer(batch["x"], "norm", batch.get("x_mask"))
+        if batch.get("x_mask") is not None:
+            # Unobserved and padding rows stay exactly 0, the window mean in normalized units.
+            x_norm = x_norm * batch["x_mask"]
         model_batch = {**batch, "x": x_norm}
         if "y" in batch:
             model_batch["y"] = self.revin_layer._normalize(batch["y"])
@@ -328,6 +331,15 @@ class Exp_Main(Exp_Basic):
         if not self.configs.use_multi_gpu:
             model_train = model_train.to(self.device)
 
+        if self.configs.model_name == "GNeuralFlow":
+            # Learn the graph first, then the network and the graph together
+            from utils.dag_learning import learn_dag
+            learn_dag(self, model_train, train_loader, vali_loader, criterion)
+        elif self.configs.model_name == "PrimeNet":
+            # Self-supervised pretraining on the input windows, then fine-tuning
+            from utils.primenet_pretraining import pretrain
+            pretrain(self, model_train, train_loader, vali_loader)
+
         if_nan_loss = False # break nested loop without using for...else...
         for train_stage in range(1, self.configs.n_train_stages + 1):
             early_stopping = EarlyStopping(patience=self.configs.patience, verbose=True)
@@ -378,6 +390,9 @@ class Exp_Main(Exp_Basic):
                             model=model_train
                         )["loss"]
 
+                        if "penalty" in outputs:  # GNeuralFlow: acyclicity of the graph
+                            loss = loss + outputs["penalty"]
+
                         # check loss
                         if torch.any(torch.isnan(loss)):
                             logger.exception("Loss is nan! Training interruptted!")
@@ -404,6 +419,8 @@ class Exp_Main(Exp_Basic):
                         if self.configs.task_name == "classification":
                             clip_grad_norm_(model_train.parameters(), max_norm=4.0)
                         model_optim.step()
+                        if hasattr(accelerator.unwrap_model(model_train), "after_step"):
+                            accelerator.unwrap_model(model_train).after_step()
 
                 if if_nan_loss:
                     accelerator.set_trigger()

@@ -41,6 +41,7 @@ for seq_len in 12 24 36 48; do
 for pred_len in 3 5 10; do
     $launch_command main.py \
         --is_training 1 \
+        --split_gap 1 \
         --loss "BrayCurtisLoss" \
         --d_model 64 \
         --n_layers 1 \

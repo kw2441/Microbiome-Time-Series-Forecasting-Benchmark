@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from layers.Autoformer_EncDec import series_decomp
+from layers.TargetTime import TargetTimeHead, target_time_enabled, require_target_time
 
 
 class Model(nn.Module):
@@ -53,7 +54,12 @@ class Model(nn.Module):
             self.projection = nn.Linear(
                 configs.enc_in * configs.seq_len, configs.num_class)
 
-    def encoder(self, x):
+        # --target_time 1 (layers/TargetTime.py): the head on [seasonal, trend] also takes tau.
+        self.target_time = target_time_enabled(configs)
+        if self.target_time:
+            self.tt_head = TargetTimeHead(2 * self.seq_len, self.pred_len)
+
+    def encoder(self, x, tau=None):
         seasonal_init, trend_init = self.decompsition(x)
         seasonal_init, trend_init = seasonal_init.permute(
             0, 2, 1), trend_init.permute(0, 2, 1)
@@ -71,11 +77,14 @@ class Model(nn.Module):
             seasonal_output = self.Linear_Seasonal(seasonal_init)
             trend_output = self.Linear_Trend(trend_init)
         x = seasonal_output + trend_output
+        if tau is not None:
+            x = self.tt_head(torch.cat([seasonal_init, trend_init], dim=-1), x, tau.unsqueeze(1))
         return x.permute(0, 2, 1)
 
-    def forecast(self, x_enc):
+    def forecast(self, x_enc, target_time=None):
         # Encoder
-        dec_out = self.encoder(x_enc)
+        tau = target_time if require_target_time(self, target_time) else None
+        dec_out = self.encoder(x_enc, tau)
         return dec_out
 
     def imputation(self, x_enc):
@@ -96,9 +105,9 @@ class Model(nn.Module):
         output = self.projection(output)
         return output
 
-    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
+    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None, target_time=None):
         if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
-            dec_out = self.forecast(x_enc)
+            dec_out = self.forecast(x_enc, target_time)
             return dec_out[:, -self.pred_len:, :]  # [B, L, D]
         if self.task_name == 'imputation':
             dec_out = self.imputation(x_enc)

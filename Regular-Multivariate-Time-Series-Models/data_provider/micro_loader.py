@@ -84,12 +84,35 @@ def mean_impute(data):
     return data_copy
 
 
-def compute_anchored_windows(valid_indices, n_total, seq_len, pred_len, purge=0):
+def gap_split_positions(first_target, last_target, n_train, n_val):
+    """Positions of the gapped train and validation windows (--split_gap 1).
+
+    first_target / last_target: position of each window's first and last target, windows
+    ordered by start. Test windows (positions n_train + n_val onward) are unchanged.
+    Validation is the last n_val windows whose every target precedes the first test target;
+    training is every earlier window whose every target precedes the first validation
+    target. The IMTS fork applies the same rule (utils/gap_split.py, compute_arma.py).
+    """
+    first_target = np.asarray(first_target)
+    last_target = np.asarray(last_target)
+    t0 = n_train + n_val
+    cand = np.flatnonzero(last_target[:t0] < first_target[t0])
+    if len(cand) == 0:
+        raise ValueError('gap split: no validation window ends before the first test target')
+    val = cand[-n_val:]
+    train = np.flatnonzero(last_target[:val[0]] < first_target[val[0]])
+    if len(train) == 0:
+        raise ValueError('gap split: no training window ends before the first validation target')
+    return train, val
+
+
+def compute_anchored_windows(valid_indices, n_total, seq_len, pred_len, purge=0, gap=0):
     """Observation-anchored windows and their chronological 80/10/10 split.
 
     Returns (starts_all, splits): every window start, and per split the absolute
     window_starts and pred_indices (grid rows of the pred_len observed targets).
-    purge=1 drops training windows whose targets reach the first test target.
+    purge=1 drops training windows whose targets reach the first test target. gap=1
+    (benchmark) applies gap_split_positions, so no observation is a target in two splits.
     """
     import math
     vi = np.asarray(valid_indices, dtype=int)
@@ -110,6 +133,12 @@ def compute_anchored_windows(valid_indices, n_total, seq_len, pred_len, purge=0)
         'val':   starts[n_train:n_train + n_val],
         'test':  starts[n_train + n_val:],
     }
+    if gap and n_train > 0 and n_val > 0 and n_test > 0:
+        first_t = np.array([int(vi[vi >= int(r) + seq_len][0]) for r in starts])
+        last_t = np.array([int(vi[vi >= int(r) + seq_len][:pred_len][-1]) for r in starts])
+        tr, va = gap_split_positions(first_t, last_t, n_train, n_val)
+        split_starts['train'] = starts[tr]
+        split_starts['val'] = starts[va]
     if purge and len(split_starts['test']) and len(split_starts['train']):
         first_test_target = int(vi[vi >= int(split_starts['test'][0]) + seq_len][0])
         last_target = np.array([int(vi[vi >= int(r) + seq_len][:pred_len][-1])
@@ -133,7 +162,8 @@ class _DatasetMicroBase(Dataset):
     def _anchored_split(self):
         _, splits = compute_anchored_windows(
             self.valid_indices, len(self.data_x), self.seq_len, self.pred_len,
-            purge=getattr(self.args, 'purge_split', 0)
+            purge=getattr(self.args, 'purge_split', 0),
+            gap=getattr(self.args, 'split_gap', 0)
         )
         flag = {0: 'train', 1: 'val', 2: 'test'}[self.set_type]
         self.window_starts = splits[flag]['window_starts']
@@ -207,12 +237,16 @@ class _DatasetMicroBase(Dataset):
 
     def _emit(self, index, seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask):
         """Return one sample; zero-shot runs with --zs_align_targets also get the targets'
-        grid offsets as a 6th element.
+        grid offsets as a 6th element, and --target_time 1 the target times
+        tau_j = d_j / seq_len, d_j = grid steps from the last input step to target j.
         """
         if (getattr(self.args, 'task_name', '') == 'zero_shot_forecast'
                 and getattr(self.args, 'zs_align_targets', 0)):
             return (seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask,
                     self.target_offsets[index])
+        if int(getattr(self.args, 'target_time', 0) or 0):
+            tau = (self.target_offsets[index] + 1).astype(np.float32) / np.float32(self.seq_len)
+            return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask, tau
         return seq_x, seq_y, seq_x_mark, seq_y_mark, seq_x_mask
 
     def __len__(self):

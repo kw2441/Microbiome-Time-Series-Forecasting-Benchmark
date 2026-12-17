@@ -53,9 +53,9 @@ class CouplingFlow(Module):
 
         # If t0 not 0, solve inverse first
         if t0 is not None:
-            x = self.flow.inverse(x, t=t0)[0]
+            x = self.flow.inverse(x, t=t0)
 
-        return self.flow(x, t=t)[0]
+        return self.flow(x, t=t)
 
 
 class ResNetFlow(Module):

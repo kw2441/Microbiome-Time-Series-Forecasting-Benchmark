@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from einops import rearrange, repeat, einsum
 
 from layers.Embed import DataEmbedding
+from layers.TargetTime import TargetTimeEmbedding, target_time_enabled, require_target_time
 
 
 class Model(nn.Module):
@@ -31,9 +32,17 @@ class Model(nn.Module):
 
         self.out_layer = nn.Linear(configs.d_model, configs.c_out, bias=False)
 
-    def forecast(self, x_enc, x_mark_enc):
+        # --target_time 1 (layers/TargetTime.py): tau embedded at the last pred_len positions,
+        # whose outputs are the forecasts, before the Mamba layers.
+        self.target_time = target_time_enabled(configs)
+        if self.target_time:
+            self.tt_emb = TargetTimeEmbedding(configs.d_model)
+
+    def forecast(self, x_enc, x_mark_enc, target_time=None):
 
         x = self.embedding(x_enc, x_mark_enc)
+        if require_target_time(self, target_time):
+            x = self.tt_emb.add_to_last(x, target_time)
         for layer in self.layers:
             x = layer(x)
 
@@ -42,9 +51,9 @@ class Model(nn.Module):
 
         return x_out
 
-    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
+    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None, target_time=None):
         if self.task_name in ['short_term_forecast', 'long_term_forecast']:
-            x_out = self.forecast(x_enc, x_mark_enc)
+            x_out = self.forecast(x_enc, x_mark_enc, target_time)
             return x_out[:, -self.pred_len:, :]
 
 

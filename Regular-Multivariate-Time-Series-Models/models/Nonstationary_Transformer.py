@@ -4,6 +4,7 @@ import torch.nn as nn
 from layers.Transformer_EncDec import Decoder, DecoderLayer, Encoder, EncoderLayer
 from layers.SelfAttention_Family import DSAttention, AttentionLayer
 from layers.Embed import DataEmbedding
+from layers.TargetTime import TargetTimeEmbedding, target_time_enabled, require_target_time
 import torch.nn.functional as F
 
 
@@ -105,18 +106,30 @@ class Model(nn.Module):
             self.dropout = nn.Dropout(configs.dropout)
             self.projection = nn.Linear(configs.d_model * configs.seq_len, configs.num_class)
 
+        self.window_stats = None    # (mean, std) of the raw window, set by the experiment loop
         self.tau_learner = Projector(enc_in=configs.enc_in, seq_len=configs.seq_len, hidden_dims=configs.p_hidden_dims,
                                      hidden_layers=configs.p_hidden_layers, output_dim=1)
         self.delta_learner = Projector(enc_in=configs.enc_in, seq_len=configs.seq_len,
                                        hidden_dims=configs.p_hidden_dims, hidden_layers=configs.p_hidden_layers,
                                        output_dim=configs.seq_len)
 
-    def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
+        # --target_time 1 (layers/TargetTime.py): tau embedded at the decoder's pred_len target
+        # positions (zero on the label part), as an extra time-feature column of x_mark_dec.
+        self.target_time = target_time_enabled(configs)
+        if self.target_time and self.task_name in ('long_term_forecast', 'short_term_forecast'):
+            self.tt_emb = TargetTimeEmbedding(configs.d_model)
+
+    def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec, target_time=None):
         x_raw = x_enc.clone().detach()
 
-        # De-stationary factors only; normalisation is done by the experiment-level RevIN.
-        mean_enc = x_enc.mean(dim=1, keepdim=True).detach()
-        std_enc = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5).detach()
+        # De-stationary factors are computed from the raw window and its mean and standard
+        # deviation; RevIN has already normalized x_enc, so both are restored from its statistics.
+        if self.window_stats is not None:
+            mean_enc, std_enc = (z.detach().expand(x_enc.shape[0], -1, -1) for z in self.window_stats)
+            x_raw = x_raw * std_enc + mean_enc
+        else:
+            mean_enc = x_enc.mean(dim=1, keepdim=True).detach()
+            std_enc = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5).detach()
 
         # B x S x E, B x 1 x E -> B x 1, positive scalar
         tau = self.tau_learner(x_raw, std_enc)
@@ -133,6 +146,8 @@ class Model(nn.Module):
         enc_out, attns = self.encoder(enc_out, attn_mask=None, tau=tau, delta=delta)
 
         dec_out = self.dec_embedding(x_dec_new, x_mark_dec)
+        if require_target_time(self, target_time):
+            dec_out = self.tt_emb.add_to_last(dec_out, target_time)
         dec_out = self.decoder(dec_out, enc_out, x_mask=None, cross_mask=None, tau=tau, delta=delta)
         return dec_out
 
@@ -213,9 +228,9 @@ class Model(nn.Module):
         output = self.projection(output)
         return output
 
-    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
+    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None, target_time=None):
         if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
-            dec_out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec)
+            dec_out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec, target_time)
             return dec_out[:, -self.pred_len:, :]  # [B, L, D]
         if self.task_name == 'imputation':
             dec_out = self.imputation(x_enc, x_mark_enc, x_dec, x_mark_dec, mask)

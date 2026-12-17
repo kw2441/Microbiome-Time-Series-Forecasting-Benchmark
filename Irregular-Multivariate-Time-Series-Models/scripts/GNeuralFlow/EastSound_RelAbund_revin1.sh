@@ -37,10 +37,11 @@ dataset_root_path=$DATA_ROOT/Metagenomics_Sci_Data/Data_files
 model_id=${model_name}_EastSound_RelAbund_revin1
 dataset_name=EastSound
 
-for seq_len in 36 48; do
+for seq_len in 12 24 36 48; do
 for pred_len in 3 5 10; do
     $launch_command main.py \
         --is_training 1 \
+        --split_gap 1 \
         --loss "BrayCurtisLoss" \
         --neuralflows_time_net "TimeTanh" \
         --neuralflows_flow_model "resnet" \

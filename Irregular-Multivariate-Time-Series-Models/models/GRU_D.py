@@ -63,21 +63,16 @@ class Model(nn.Module):
         self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
         self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
 
-    def convert_to_delta(self, x_mark: torch.Tensor) -> torch.Tensor:
+    def convert_to_delta(self, x_mark: torch.Tensor, observed_mask: torch.Tensor) -> torch.Tensor:
         # Ensure x_mark is of shape [batch_size, n_steps, n_features]
         batch_size, n_steps, n_features = x_mark.shape
         
-        # Initialize delta tensor with the same shape as x_mark
-        delta = torch.zeros((batch_size, n_steps, n_features), device=x_mark.device)
-        
-        # Calculate deltas for each feature
-        # Use slicing to get the difference between current and previous timesteps
-        delta[:, 1:, :] = x_mark[:, 1:, :] - x_mark[:, :-1, :]
-        
-        # The first time step can be set to zero or left as is
-        # delta[:, 0, :] = 0  # Optional, already initialized to zero
-
-        return delta
+        # Time since each feature was last observed (Che et al. 2018, Eq. 2):
+        #   delta_0 = 0,  delta_t = s_t - s_{t-1} + (1 - m_{t-1}) * delta_{t-1}
+        steps = [torch.zeros((batch_size, n_features), device=x_mark.device, dtype=x_mark.dtype)]
+        for t in range(1, n_steps):
+            steps.append(x_mark[:, t, :] - x_mark[:, t - 1, :] + (1 - observed_mask[:, t - 1, :]) * steps[-1])
+        return torch.stack(steps, dim=1)
 
     def calculate_empirical_mean(self, x: torch.Tensor, missing_mask: torch.Tensor) -> torch.Tensor:
         # Ensure x is of shape [batch_size, n_steps, n_features]
@@ -101,25 +96,13 @@ class Model(nn.Module):
     def fill_locf(self, x: torch.Tensor, missing_mask: torch.Tensor) -> torch.Tensor:
         # Ensure x is of shape [batch_size, n_steps, n_features]
         batch_size, n_steps, n_features = x.shape
-        
-        # Create a tensor to store the indices of the last observed values
-        last_observed_indices = torch.zeros((batch_size, n_features), dtype=torch.long, device=x.device)
-        
-        # Create a mask for valid (non-missing) values
+        # Last observation carried forward: the latest value observed up to t, 0 before the first
+        # observation.
         valid_mask = ~missing_mask.bool()
-        
-        # Use torch.arange to create a tensor of indices
-        indices = torch.arange(n_steps, device=x.device).unsqueeze(0).unsqueeze(-1).expand(batch_size, -1, n_features)
-        
-        # Update last_observed_indices with the most recent valid index for each feature
-        last_observed_indices = torch.where(valid_mask, indices, last_observed_indices.unsqueeze(1))
-        last_observed_indices, _ = torch.max(last_observed_indices, dim=1)
-        
-        # Create a tensor of the last observed values
-        last_observed_values = x[torch.arange(batch_size).unsqueeze(1), last_observed_indices, torch.arange(n_features)]
-        
-        # Fill missing values with the last observed values
-        return torch.where(missing_mask.bool(), last_observed_values.unsqueeze(1), x)
+        indices = torch.arange(n_steps, device=x.device).view(1, -1, 1).expand(batch_size, -1, n_features)
+        last = torch.cummax(torch.where(valid_mask, indices, torch.full_like(indices, -1)), dim=1)[0]
+        filled = torch.gather(x, 1, last.clamp(min=0))
+        return torch.where(last >= 0, filled, torch.zeros_like(filled))
 
     def forward(
         self, 
@@ -157,26 +140,31 @@ class Model(nn.Module):
 
         x_mark = repeat(x_mark[:, :, 0], "b l -> b l f", f=x.shape[-1])
         y_mark = repeat(y_mark[:, :, 0], "b l -> b l f", f=x.shape[-1])
+        padding = None
         if self.configs.task_name in ["short_term_forecast", "long_term_forecast"]:
             x_padding = torch.zeros_like(y, device=x.device)
             X = torch.cat([x, x_padding], dim=1)
             missing_mask = torch.cat([x_mask, x_padding], dim=1)
-            deltas = self.convert_to_delta(torch.cat([x_mark, y_mark], dim=1))
-            empirical_mean = self.calculate_empirical_mean(X, missing_mask)
-            X_filledLOCF = self.fill_locf(X, missing_mask)
-            # print(f"{X_filledLOCF[0]=}")
-            # input()
+            # missing_mask is 1 = observed, as the backbone expects; the helpers take 1 = missing.
+            deltas = self.convert_to_delta(torch.cat([x_mark, y_mark], dim=1), missing_mask)
+            empirical_mean = self.calculate_empirical_mean(X, 1 - missing_mask)
+            X_filledLOCF = self.fill_locf(X, 1 - missing_mask)
+            # Padding rows are not time steps: the hidden state passes through them unchanged. With
+            # --input_grid 1 every row is a grid step and is processed.
+            if not int(getattr(self.configs, 'input_grid', 0) or 0):
+                in_history = torch.arange(X.shape[1], device=X.device).unsqueeze(0) < SEQ_LEN
+                padding = in_history & (missing_mask.sum(dim=-1) == 0)
         elif self.configs.task_name in ["imputation", "classification"]:
             X = x
             missing_mask = x_mask
-            deltas = self.convert_to_delta(x_mark)
-            empirical_mean = self.calculate_empirical_mean(x, x_mask)
-            X_filledLOCF = self.fill_locf(x, x_mask)
+            deltas = self.convert_to_delta(x_mark, x_mask)
+            empirical_mean = self.calculate_empirical_mean(x, 1 - x_mask)
+            X_filledLOCF = self.fill_locf(x, 1 - x_mask)
         else:
             raise NotImplementedError(f"{self.configs.task_name} not implemented for GRU_D")
         # END adaptor
 
-        representation_collector, hidden_state = self.backbone(X, missing_mask, deltas, empirical_mean, X_filledLOCF) # (BATCH_SIZE, n_steps, rnn_hidden_size), (BATCH_SIZE, rnn_hidden_size)
+        representation_collector, hidden_state = self.backbone(X, missing_mask, deltas, empirical_mean, X_filledLOCF, padding) # (BATCH_SIZE, n_steps, rnn_hidden_size), (BATCH_SIZE, rnn_hidden_size)
 
 
         if self.configs.task_name in ['long_term_forecast', 'short_term_forecast', "imputation"]:
@@ -236,11 +224,11 @@ class BackboneGRUD(nn.Module):
         self.rnn_hidden_size = rnn_hidden_size
 
         # create models
-        self.rnn_cell = nn.GRUCell(self.n_features * 2 + self.rnn_hidden_size, self.rnn_hidden_size)
+        self.rnn_cell = GRUDCell(self.n_features, self.rnn_hidden_size)
         self.temp_decay_h = TemporalDecay(input_size=self.n_features, output_size=self.rnn_hidden_size, diag=False)
         self.temp_decay_x = TemporalDecay(input_size=self.n_features, output_size=self.n_features, diag=True)
 
-    def forward(self, X, missing_mask, deltas, empirical_mean, X_filledLOCF) -> Tuple[torch.Tensor, ...]:
+    def forward(self, X, missing_mask, deltas, empirical_mean, X_filledLOCF, padding=None) -> Tuple[torch.Tensor, ...]:
         """Forward processing of GRU-D.
 
         Parameters
@@ -276,17 +264,49 @@ class BackboneGRUD(nn.Module):
 
             gamma_h = self.temp_decay_h(d)
             gamma_x = self.temp_decay_x(d)
+            state_before = hidden_state
             hidden_state = hidden_state * gamma_h
             representation_collector.append(hidden_state)
 
             x_h = gamma_x * x_filledLOCF + (1 - gamma_x) * empirical_mean
             x_replaced = m * x + (1 - m) * x_h
-            data_input = torch.cat([x_replaced, hidden_state, m], dim=1)
-            hidden_state = self.rnn_cell(data_input, hidden_state)
+            hidden_state = self.rnn_cell(x_replaced, m, hidden_state)
+            if padding is not None:
+                hidden_state = torch.where(padding[:, t:t + 1], state_before, hidden_state)
 
         representation_collector = torch.stack(representation_collector, dim=1)
 
         return representation_collector, hidden_state
+
+class GRUDCell(nn.Module):
+    """Update equations of GRU-D (Che et al. 2018, Section 2.2), h being the decayed hidden state:
+
+        z  = sigmoid(W_z x + U_z h + V_z m + b_z)
+        r  = sigmoid(W_r x + U_r h + V_r m + b_r)
+        h~ = tanh(W x + U (r * h) + V m + b)
+        h' = (1 - z) * h + z * h~
+
+    Initial weights as in the authors' code: Glorot uniform (W, V), orthogonal (U), zero (b).
+    """
+    def __init__(self, n_features: int, hidden_size: int):
+        super().__init__()
+        self.hidden_size = hidden_size
+        # rows: update gate z, reset gate r, candidate h~
+        self.W = Parameter(torch.empty(3 * hidden_size, n_features))
+        self.U = Parameter(torch.empty(3 * hidden_size, hidden_size))
+        self.V = Parameter(torch.empty(3 * hidden_size, n_features))
+        self.b = Parameter(torch.zeros(3 * hidden_size))
+        nn.init.xavier_uniform_(self.W)
+        nn.init.orthogonal_(self.U)
+        nn.init.xavier_uniform_(self.V)
+
+    def forward(self, x: torch.Tensor, m: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        H = self.hidden_size
+        gates, candidate = (F.linear(x, self.W, self.b) + F.linear(m, self.V)).split([2 * H, H], dim=1)
+        z, r = torch.sigmoid(gates + F.linear(h, self.U[:2 * H])).chunk(2, dim=1)
+        candidate = torch.tanh(candidate + F.linear(r * h, self.U[2 * H:]))
+        return (1 - z) * h + z * candidate
+
 
 class TemporalDecay(nn.Module):
     """The module used to generate the temporal decay factor gamma in the GRU-D model.

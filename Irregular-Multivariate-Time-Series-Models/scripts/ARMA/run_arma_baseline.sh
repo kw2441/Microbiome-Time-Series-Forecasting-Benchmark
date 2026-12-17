@@ -30,6 +30,7 @@ export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
 python compute_arma.py \
+    --gap-split \
     --results-dir storage/results \
     --data-root-dir "$DATA_ROOT" \
     --datasets EastSound SPOT Limony moving_tongue \

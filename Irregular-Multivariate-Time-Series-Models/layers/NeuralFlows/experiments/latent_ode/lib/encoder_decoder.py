@@ -68,8 +68,6 @@ class Encoder_z0_ODE_RNN(nn.Module):
         for i in time_points_iter:
             t = (t_i - prev_t).unsqueeze(1)
             h = self.z0_diffeq_solver(h.unsqueeze(1), t).squeeze(1)
-            h = repeat(h, "1 hid_dim -> BATCH_SIZE hid_dim", BATCH_SIZE=batch_size)
-            
 
             xi = data[:,i,:]
             h_, c_ = self.lstm(xi, (h, c))

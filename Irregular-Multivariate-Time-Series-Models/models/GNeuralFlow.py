@@ -13,6 +13,7 @@ from layers.GNeuralFlow.models.gru import GRUFlow
 from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
+from utils.patch_edges import padding_at_last_observation
 
 
 class Model(nn.Module):
@@ -84,9 +85,13 @@ class Model(nn.Module):
         if self.use_divmean:
             x = self.divmean_layer(x, "norm", x_mask)
 
+        # Padding rows hold no observation; they take the time of the last one.
+        if not getattr(self.configs, "input_grid", 0):
+            x_mark = padding_at_last_observation(x_mark[:, :, 0], x_mask).unsqueeze(-1)
+
         # We have to dynamically construct graph for input time series
         # Forward pass to get adjacency matrix
-        adj_matrix = self.graph_learner().to(x.device)
+        adj_matrix = self.graph_learner().to(x.device, dtype=x.dtype)
         # END adaptor
 
         if self.configs.task_name in ['long_term_forecast', 'short_term_forecast', "imputation"]:
@@ -112,11 +117,17 @@ class Model(nn.Module):
                 "mask": y_mask[:, :, f_dim:],
                 "loss": loss
             }
+            if self.training:   # acyclicity penalty of the graph, added to the forecast loss (utils/dag_learning.py)
+                _ret["penalty"], _ret["h"] = self.graph_learner.penalty()
             if self.use_divmean:
                 _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
             return _ret
         else:
             raise NotImplementedError()
+
+    def after_step(self):
+        """Called after every optimizer step."""
+        self.graph_learner.project()
 
     def create_LatentODE_model(
         self, 
@@ -204,11 +215,39 @@ class SolverWrapper(nn.Module):
         return y
 
 class GraphLearner(nn.Module):
+    """Adjacency matrix A of the authors' code (nfe/experiments/base_experiment.py, scheme "lgnf").
+
+    - init_dag: Xavier-uniform values, zero diagonal;
+    - train_epoch: the network sees A / max(A) and A pays 0.5*rho*h^2 + alpha*h; its gradient is
+      clipped at norm 1 and its entries are clamped to [0, 1] after every step;
+    - validation and test: the network sees A itself (validation_step(self.A.data), test_step(best_A)).
+
+    rho and alpha are set by utils/dag_learning.py. A is kept in double precision because rho grows up
+    to 1e26 and h up to exp(V / 3), which overflow single precision.
+    """
     def __init__(self, n_variables):
         super(GraphLearner, self).__init__()
-        self.adjacency_matrix = nn.Parameter(torch.randn(n_variables, n_variables)).cuda()
+        init = nn.init.xavier_uniform_(torch.zeros(n_variables, n_variables)).fill_diagonal_(0.0)
+        self.adjacency_matrix = nn.Parameter(init.double())
+        self.adjacency_matrix.register_hook(self._clip)
+        self.rho, self.alpha = 1.0, 0.0
+
+    @staticmethod
+    def _clip(grad, max_norm=1.0):
+        return grad * torch.clamp(max_norm / (grad.norm() + 1e-6), max=1.0)
+
+    def _scaled(self):
+        A = self.adjacency_matrix
+        return A / A.max().detach().clamp(min=1e-12)
 
     def forward(self):
-        # Optionally apply some transformation
-        adj_matrix = F.softmax(self.adjacency_matrix, dim=-1)  # Row-wise softmax
-        return adj_matrix
+        return self._scaled() if self.training else self.adjacency_matrix
+
+    def penalty(self):
+        A_hat = self._scaled()
+        h = torch.trace(torch.matrix_exp(A_hat * A_hat)) - A_hat.shape[0]
+        return 0.5 * self.rho * h * h + self.alpha * h, h.detach()
+
+    @torch.no_grad()
+    def project(self):
+        self.adjacency_matrix.clamp_(0.0, 1.0)

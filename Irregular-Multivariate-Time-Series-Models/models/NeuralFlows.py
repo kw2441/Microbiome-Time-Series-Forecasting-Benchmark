@@ -15,6 +15,7 @@ from layers.NeuralFlows.models import (
 from layers.RevIN.RevIN import MaskedDivMean
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
+from utils.patch_edges import padding_at_last_observation
 
 
 class Model(nn.Module):
@@ -85,6 +86,10 @@ class Model(nn.Module):
 
         # Re-zero masked positions; RevIN makes them non-zero but check_mask needs 0.
         x = x * x_mask
+
+        # Padding rows hold no observation; they take the time of the last one.
+        if not getattr(self.configs, "input_grid", 0):
+            x_mark = padding_at_last_observation(x_mark[:, :, 0], x_mask).unsqueeze(-1)
 
         # Encoder_z0_ODE_RNN minimum_step could be too small, or DiffeqSolver odeint raise "t must be strictly increasing or decreasing". Temporally reset timesteps
         # mark = torch.arange(x.shape[1] + y.shape[1], device=x.device, dtype=x.dtype) / (x.shape[1] + y.shape[1])

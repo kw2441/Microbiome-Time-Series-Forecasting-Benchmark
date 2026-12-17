@@ -5,6 +5,7 @@ import torch.nn.functional as F
 import torch.fft
 from layers.Embed import DataEmbedding
 from layers.Conv_Blocks import Inception_Block_V1
+from layers.TargetTime import TargetTimeEmbedding, target_time_enabled, require_target_time
 
 
 def FFT_for_Period(x, k=2):
@@ -101,12 +102,19 @@ class Model(nn.Module):
             self.projection = nn.Linear(
                 configs.d_model * configs.seq_len, configs.num_class)
 
-    def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
+        # --target_time 1 (layers/TargetTime.py): tau embedded at the pred_len output positions.
+        self.target_time = target_time_enabled(configs)
+        if self.target_time:
+            self.tt_emb = TargetTimeEmbedding(configs.d_model)
+
+    def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec, target_time=None):
 
         # embedding
         enc_out = self.enc_embedding(x_enc, x_mark_enc)  # [B,T,C]
         enc_out = self.predict_linear(enc_out.permute(0, 2, 1)).permute(
             0, 2, 1)  # align temporal dimension
+        if require_target_time(self, target_time):
+            enc_out = self.tt_emb.add_to_last(enc_out, target_time)
         # TimesNet
         for i in range(self.layer):
             enc_out = self.layer_norm(self.model[i](enc_out))
@@ -186,9 +194,9 @@ class Model(nn.Module):
         output = self.projection(output)  # (batch_size, num_classes)
         return output
 
-    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
+    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None, target_time=None):
         if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
-            dec_out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec)
+            dec_out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec, target_time)
             return dec_out[:, -self.pred_len:, :]  # [B, L, D]
         if self.task_name == 'imputation':
             dec_out = self.imputation(

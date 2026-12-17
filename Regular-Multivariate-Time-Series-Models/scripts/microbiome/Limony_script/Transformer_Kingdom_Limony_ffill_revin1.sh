@@ -41,6 +41,8 @@ label_len=$((seq_len / 2))
 python -u run.py \
   --task_name long_term_forecast \
   --is_training 1 \
+  --split_gap 1 \
+  --mask_revin 2 \
   --root_path $dataset_root_path \
   --data_path $dataset_file_name \
   --freq d \

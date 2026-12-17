@@ -1,117 +1,51 @@
-import torch
-import torch.nn.functional as F
 from torch import nn
-from layers.Transformer_EncDec import Encoder, EncoderLayer
-from layers.SelfAttention_Family import FullAttention, AttentionLayer
-from layers.Embed import PatchEmbedding
+from transformers import PatchTSTConfig, PatchTSTForPrediction
 
-
-class Transpose(nn.Module):
-    def __init__(self, *dims, contiguous=False):
-        super().__init__()
-        self.dims, self.contiguous = dims, contiguous
-
-    def forward(self, x):
-        if self.contiguous:
-            return x.transpose(*self.dims).contiguous()
-        else:
-            return x.transpose(*self.dims)
-
-
-class FlattenHead(nn.Module):
-    def __init__(self, n_vars, nf, target_window, head_dropout=0):
-        super().__init__()
-        self.n_vars = n_vars
-        self.flatten = nn.Flatten(start_dim=-2)
-        self.linear = nn.Linear(nf, target_window)
-        self.dropout = nn.Dropout(head_dropout)
-
-    def forward(self, x):  # x: [bs x nvars x d_model x patch_num]
-        x = self.flatten(x)
-        x = self.linear(x)
-        x = self.dropout(x)
-        return x
+from layers.TargetTime import TargetTimeHead, target_time_enabled, require_target_time
 
 
 class Model(nn.Module):
-    """MicroProphet: TSLib PatchTST with MicroProphet's defaults and no patch masking.
+    """MicroProphet: Hugging Face's PatchTSTForPrediction with the authors' settings.
 
-    Defaults: patch_len=3, stride=1, d_model=64, n_heads=4, e_layers=3, d_ff=256.
-    The TSLib backbone differs from HuggingFace's PatchTST (head, norm, padding,
-    positional encoding).
+    patch_length 3, patch_stride 1, d_model 64, 3 layers, ffn_dim 256, 4 heads, no input
+    scaling, mean-pooled linear head. PatchTSTForPrediction disables input masking itself.
+    Needs an input window longer than one patch.
+
+    Reference: https://github.com/HUST-NingKang-Lab/MicroProphet
     """
 
-    def __init__(self, configs, patch_len=3, stride=1):
-        """
-        patch_len:  int,   patch length for patch_embedding (default=3, per MicroProphet)
-        stride:     int,   stride for patch_embedding (default=1, per MicroProphet)
-        """
+    def __init__(self, configs):
         super().__init__()
         self.task_name = configs.task_name
-        self.seq_len = configs.seq_len
         self.pred_len = configs.pred_len
-        padding = stride
+        self.net = PatchTSTForPrediction(PatchTSTConfig(
+            num_input_channels=configs.enc_in,
+            context_length=configs.seq_len,
+            do_mask_input=True,
+            num_hidden_layers=configs.e_layers,
+            d_model=configs.d_model,
+            patch_length=3,
+            patch_stride=1,
+            num_attention_heads=configs.n_heads,
+            ffn_dim=configs.d_ff,
+            scaling=False,
+            prediction_length=configs.pred_len,
+        ))
+        # Same attention without storing the attention maps.
+        self.net.config._attn_implementation = "sdpa"
+        # --target_time 1 (layers/TargetTime.py): the linear head also takes tau.
+        self.target_time = target_time_enabled(configs)
+        self._tau = None
+        if self.target_time:
+            self.tt_head = TargetTimeHead(configs.d_model, configs.pred_len)
+            self.net.head.projection.register_forward_hook(self._add_target_time)
 
-        # Patching and embedding
-        self.patch_embedding = PatchEmbedding(
-            configs.d_model, patch_len, stride, padding, configs.dropout)
+    def _add_target_time(self, module, inputs, output):
+        """inputs[0]: pooled representation (B, C, d_model); output (B, C, pred_len)."""
+        return output if self._tau is None else self.tt_head(inputs[0], output, self._tau.unsqueeze(1))
 
-        # Encoder
-        self.encoder = Encoder(
-            [
-                EncoderLayer(
-                    AttentionLayer(
-                        FullAttention(False, configs.factor, attention_dropout=configs.dropout,
-                                      output_attention=False),
-                        configs.d_model, configs.n_heads),
-                    configs.d_model,
-                    configs.d_ff,
-                    dropout=configs.dropout,
-                    activation=configs.activation
-                ) for _ in range(configs.e_layers)
-            ],
-            norm_layer=nn.Sequential(
-                Transpose(1, 2), nn.BatchNorm1d(configs.d_model), Transpose(1, 2))
-        )
-
-        # Prediction head
-        self.head_nf = configs.d_model * \
-                       int((configs.seq_len - patch_len) / stride + 2)
-        if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
-            self.head = FlattenHead(configs.enc_in, self.head_nf, configs.pred_len,
-                                    head_dropout=configs.dropout)
-        elif self.task_name == 'imputation' or self.task_name == 'anomaly_detection':
-            self.head = FlattenHead(configs.enc_in, self.head_nf, configs.seq_len,
-                                    head_dropout=configs.dropout)
-        elif self.task_name == 'classification':
-            self.flatten = nn.Flatten(start_dim=-2)
-            self.dropout = nn.Dropout(configs.dropout)
-            self.projection = nn.Linear(
-                self.head_nf * configs.enc_in, configs.num_class)
-
-
-    def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
-
-        # Patching and embedding: [B, T, C] -> [B, C, T] -> [B*C, patch_num, d_model]
-        x_enc = x_enc.permute(0, 2, 1)
-        enc_out, n_vars = self.patch_embedding(x_enc)
-
-        # Encoder: [B*C, patch_num, d_model]
-        enc_out, attns = self.encoder(enc_out)
-
-        # Reshape: [B, C, patch_num, d_model] -> [B, C, d_model, patch_num]
-        enc_out = torch.reshape(
-            enc_out, (-1, n_vars, enc_out.shape[-2], enc_out.shape[-1]))
-        enc_out = enc_out.permute(0, 1, 3, 2)
-
-        # Head: [B, C, pred_len] -> [B, pred_len, C]
-        dec_out = self.head(enc_out)
-        dec_out = dec_out.permute(0, 2, 1)
-
-        return dec_out
-
-    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
-        if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
-            dec_out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec)
-            return dec_out[:, -self.pred_len:, :]  # [B, L, D]
+    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None, target_time=None):
+        if self.task_name in ('long_term_forecast', 'short_term_forecast'):
+            self._tau = target_time if require_target_time(self, target_time) else None
+            return self.net(past_values=x_enc).prediction_outputs     # (B, pred_len, C)
         return None

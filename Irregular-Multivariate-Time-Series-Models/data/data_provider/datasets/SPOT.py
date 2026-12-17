@@ -1,4 +1,6 @@
 # SPOT metagenomics dataset (Data/SPOT/split_datasets/)
+from utils.timing_ablation import timing_setup, nominal_query_marks, grid_input, grid_report, check_grid_flags
+from utils.patch_edges import patch_edges_months, split_rows
 import math
 import warnings
 import os
@@ -76,6 +78,10 @@ class Data(Dataset):
         sample_index_train, sample_index_val = train_test_split(
             sample_index_train_val, test_size=1/9, shuffle=False  # (1/9)*0.9 = 0.1 overall → 80/10/10
         )
+        if getattr(configs, 'split_gap', 0):
+            from utils.gap_split import gap_split_indices
+            sample_index_train, sample_index_val = gap_split_indices(
+                self.samples, sample_index_train, sample_index_val, sample_index_test)
 
         if flag == "train":
             self.sample_index = sample_index_train
@@ -146,6 +152,7 @@ class Data(Dataset):
             "y": sample_dict['y'],
             "y_mark": sample_dict['y_mark'],
             "y_mask": sample_dict['y_mask'],
+            "x_edges": sample_dict['x_edges'],
             "sample_ID": self.sample_index[index],
             "_configs": self.configs,
         }
@@ -190,6 +197,15 @@ class Data(Dataset):
         # L_TOTAL_td is the Timedelta of seq_len + pred_len months from the window start.
         seq_len_offset  = pd.DateOffset(months=self.seq_len)
         L_TOTAL_months  = self.seq_len + self.pred_len
+        # Target-timing options (utils/timing_ablation.py): the span is already fixed here, so
+        # --time_scale fixed changes nothing; --query_times nominal puts target j at T_in + j months.
+        time_scale, query_times, _, _ = timing_setup(
+            self.configs, df_raw['date'], pd.Timedelta(0), self.pred_len)
+        # --input_grid 1: the MTS grid of this dataset.
+        check_grid_flags(self.configs)
+        grid_on = bool(getattr(self.configs, 'input_grid', 0))
+        grid_step, grid_rows = pd.DateOffset(months=1), self.seq_len
+        grid_tag = f'{self.configs.dataset_file_name} {self.seq_len}_{self.pred_len} {self.flag}'
 
         # Iterate through each potential starting point
         i = 0
@@ -212,6 +228,7 @@ class Data(Dataset):
 
             # Exact Timedelta of seq_len + pred_len months from start_time.
             L_TOTAL_td = (start_time + pd.DateOffset(months=L_TOTAL_months)) - start_time
+            x_edges = patch_edges_months(start_time, self.seq_len, self.configs.patch_len, L_TOTAL_td)
 
             # Input sequence - all observations within seq_len months
             x_data = df_raw.loc[x_indices, feature_cols].values
@@ -221,7 +238,13 @@ class Data(Dataset):
             y_indices = range(last_x_idx + 1, last_x_idx + 1 + self.pred_len)
             y_data = df_raw.iloc[y_indices][feature_cols].values
             y_time = ((df_raw.iloc[y_indices]['date'] - start_time) / L_TOTAL_td).values
+            if query_times == 'nominal':
+                y_time = np.array([((start_time + pd.DateOffset(months=self.seq_len + j)) - start_time)
+                                   / L_TOTAL_td for j in range(1, self.pred_len + 1)], dtype=float)
 
+            if grid_on:
+                x_data, x_time = grid_input(x_data, df_raw.loc[x_indices, 'date'].values, start_time,
+                                            grid_rows, grid_step, L_TOTAL_td, tag=grid_tag)
             # Create masks for available (non-NaN) data
             x_mask = ~np.isnan(x_data)
             y_mask = ~np.isnan(y_data)
@@ -254,6 +277,7 @@ class Data(Dataset):
                 'y': y_tensor,
                 'y_mark': y_time_tensor,
                 'y_mask': y_mask_tensor,
+                'x_edges': x_edges,
             }
             # Observation indices of this window's first/last target, for --purge_split.
             sample['y_obs_first'] = int(y_indices[0])
@@ -262,6 +286,9 @@ class Data(Dataset):
 
             # Move to next starting point (advance by 1 observation)
             i += 1
+
+        if grid_on:
+            grid_report(grid_tag, logger)
 
         # Determine max sequence lengths for padding
         if self.flag != "val":
@@ -284,35 +311,12 @@ class Data(Dataset):
                 if self.configs.collate_fn == "collate_fn_patch":
                     assert SEQ_LEN % PATCH_LEN == 0, f"seq_len {SEQ_LEN} should be divisible by patch_len {PATCH_LEN}"
                     n_patch: int = SEQ_LEN // PATCH_LEN
-                    n_patch_y: int = math.ceil(PRED_LEN / PATCH_LEN)
-
-                    patch_i_end_previous = 0
-                    for i in range(n_patch):
-                        observations = sample['x_mark'] < ((i + 1) * PATCH_LEN / (SEQ_LEN + PRED_LEN))
-                        patch_i_end = observations.sum()
-                        sample_mask = slice(patch_i_end_previous, patch_i_end)
-                        x_patch_i = sample['x'][sample_mask]
-                        if len(x_patch_i) > self.patch_len_max_irr:
-                            self.patch_len_max_irr = len(x_patch_i)
-
-                        patch_i_end_previous = patch_i_end
-
-                    patch_j_end_previous = 0
-                    for j in range(n_patch_y):
-                        observations = sample['y_mark'] < (((n_patch + j + 1) * PATCH_LEN) / (SEQ_LEN + PRED_LEN))
-                        patch_j_end = observations.sum()
-                        sample_mask = slice(patch_j_end_previous, patch_j_end)
-                        y_patch_j = sample['y'][sample_mask]
-                        if len(y_patch_j) > self.patch_len_max_irr:
-                            self.patch_len_max_irr = len(y_patch_j)
-
-                        patch_j_end_previous = patch_j_end
+                    for rows in split_rows(sample['x_mark'], sample['x_edges']):
+                        self.patch_len_max_irr = max(self.patch_len_max_irr, rows.stop - rows.start)
 
             if self.configs.collate_fn == "collate_fn_patch":
                 n_patch: int = SEQ_LEN // PATCH_LEN
-                n_patch_y: int = math.ceil(PRED_LEN / PATCH_LEN)
                 self.seq_len_max_irr = max(self.seq_len_max_irr, self.patch_len_max_irr * n_patch)
-                self.pred_len_max_irr = max(self.pred_len_max_irr, self.patch_len_max_irr * n_patch_y)
 
             # Create a new field in global configs to pass information to models
             self.configs.seq_len_max_irr = self.seq_len_max_irr
@@ -463,9 +467,7 @@ def collate_fn_patch(
     SEQ_LEN = configs.seq_len
     assert SEQ_LEN % PATCH_LEN == 0, f"seq_len {SEQ_LEN} should be divisible by patch_len {PATCH_LEN}"
     n_patch: int = SEQ_LEN // PATCH_LEN
-    n_patch_y: int = math.ceil(configs.pred_len / PATCH_LEN)
 
-    L_TOTAL = getattr(configs, 'L_TOTAL', SEQ_LEN + configs.pred_len)
 
     for sample_dict in batch:
         x = sample_dict['x']
@@ -476,42 +478,21 @@ def collate_fn_patch(
         y_mask = sample_dict['y_mask']
         sample_ID = sample_dict["sample_ID"]
 
-        patch_i_end_previous = 0
-
-        for i in range(n_patch):
-            observations = x_mark < ((i + 1) * PATCH_LEN / L_TOTAL)
-            patch_i_end = observations.sum()
-            sample_mask = slice(patch_i_end_previous, patch_i_end)
-            x_patch_i = x[sample_mask]
-            if len(x_patch_i) == 0:
+        # input: one block per patch, the patches tiling the input window (utils/patch_edges.py)
+        for rows in split_rows(x_mark, sample_dict['x_edges']):
+            if rows.stop == rows.start:
                 xs.append(torch.full((1, x.shape[-1]), fill_value=float("nan"), device=x.device))
                 x_marks.append(torch.zeros((1), device=x.device))
                 x_masks.append(torch.zeros((1, x.shape[-1]), device=x.device))
             else:
-                xs.append(x_patch_i)
-                x_marks.append(x_mark[sample_mask])
-                x_masks.append(x_mask[sample_mask])
+                xs.append(x[rows])
+                x_marks.append(x_mark[rows])
+                x_masks.append(x_mask[rows])
 
-            patch_i_end_previous = patch_i_end
-
-        patch_j_end_previous = 0
-
-        for j in range(n_patch_y):
-            observations = y_mark < (((n_patch + j + 1) * PATCH_LEN) / L_TOTAL)
-            patch_j_end = observations.sum()
-            sample_mask = slice(patch_j_end_previous, patch_j_end)
-            y_patch_j = y[sample_mask]
-            if len(y_patch_j) == 0:
-                ys.append(torch.full((1, y.shape[-1]), fill_value=float("nan"), device=y.device))
-                y_marks.append(torch.zeros((1), device=y.device))
-                y_masks.append(torch.zeros((1, y.shape[-1]), device=y.device))
-            else:
-                ys.append(y_patch_j)
-                y_marks.append(y_mark[sample_mask])
-                y_masks.append(y_mask[sample_mask])
-
-            patch_j_end_previous = patch_j_end
-
+        # targets: in order, not patched
+        ys.append(y)
+        y_marks.append(y_mark)
+        y_masks.append(y_mask)
         sample_IDs.append(sample_ID)
 
     ENC_IN = xs[0].shape[-1]
@@ -520,9 +501,9 @@ def collate_fn_patch(
     xs.append(torch.zeros(patch_len_max_irr, ENC_IN))
     x_marks.append(torch.zeros(patch_len_max_irr))
     x_masks.append(torch.zeros(patch_len_max_irr, ENC_IN))
-    ys.append(torch.zeros(patch_len_max_irr, ENC_IN))
-    y_marks.append(torch.zeros(patch_len_max_irr))
-    y_masks.append(torch.zeros(patch_len_max_irr, ENC_IN))
+    ys.append(torch.zeros(pred_len_max_irr, ENC_IN))
+    y_marks.append(torch.zeros(pred_len_max_irr))
+    y_masks.append(torch.zeros(pred_len_max_irr, ENC_IN))
 
     xs = pad_sequence(xs, batch_first=True, padding_value=float("nan"))
     x_marks = pad_sequence(x_marks, batch_first=True)
@@ -564,9 +545,10 @@ def collate_fn_patch(
         "x": torch.nan_to_num(xs.view(-1, patch_len_max_irr * n_patch, ENC_IN)),
         "x_mark": x_marks.view(-1, patch_len_max_irr * n_patch).unsqueeze(-1).float(),
         "x_mask": x_masks.view(-1, patch_len_max_irr * n_patch, ENC_IN).float(),
-        "y": torch.nan_to_num(ys.view(-1, patch_len_max_irr * n_patch_y, ENC_IN)),
-        "y_mark": y_marks.view(-1, patch_len_max_irr * n_patch_y).unsqueeze(-1).float(),
-        "y_mask": y_masks.view(-1, patch_len_max_irr * n_patch_y, ENC_IN).float(),
+        "y": torch.nan_to_num(ys.view(-1, pred_len_max_irr, ENC_IN)),
+        "y_mark": y_marks.view(-1, pred_len_max_irr).unsqueeze(-1).float(),
+        "y_mask": y_masks.view(-1, pred_len_max_irr, ENC_IN).float(),
+        "x_edges": torch.stack([d['x_edges'] for d in batch]).float(),
         "sample_ID": sample_IDs
     }
     return out

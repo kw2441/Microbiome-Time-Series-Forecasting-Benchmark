@@ -19,15 +19,17 @@ class Normalize(nn.Module):
         if self.affine:
             self._init_params()
 
-    def forward(self, x, mode: str, mask=None):
+    def forward(self, x, mode: str, mask=None, rezero=True):
         """Normalise or invert.
 
         :param mask: optional (B, L, 1|C) tensor, 1 = observed. Statistics use observed
             steps only and unobserved steps are set to 0; input must be NaN-free.
+        :param rezero: with a mask, False keeps the unobserved steps at their filled value,
+            normalized by the observed-step statistics (--mask_revin 2).
         """
         if mode == 'norm':
             self._get_statistics(x, mask)
-            x = self._normalize(x, mask)
+            x = self._normalize(x, mask if rezero else None)
         elif mode == 'denorm':
             x = self._denormalize(x)
         else:

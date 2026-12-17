@@ -72,17 +72,20 @@ class multiTimeAttention(nn.Module):
         value: (176, 1, 3, 16)
         mask: (176, 1, 3, 0)
         '''
-        dim = value.size(-1)
+        # Masked softmax per variable, out_qv = sum_k exp(s_qk) m_kv x_kv / sum_k exp(s_qk) m_kv. The scores
+        # do not depend on v, so two matrix products replace one copy of the scores per variable. Double
+        # precision keeps the exponentials from underflowing.
+        assert dropout is None
         d_k = query.size(-1)
-        scores = torch.matmul(query, key.transpose(-2, -1)) \
-                 / math.sqrt(d_k)
-        scores = scores.unsqueeze(-1).repeat_interleave(dim, dim=-1)
-        if mask is not None:
-            scores = scores.masked_fill(mask.to(query.device).unsqueeze(-3) == 0, -1e9)
-        p_attn = F.softmax(scores, dim = -2)
-        if dropout is not None:
-            p_attn = dropout(p_attn)
-        return torch.sum(p_attn.to(query.device)*value.unsqueeze(-3).to(query.device), -2), p_attn.to(query.device)
+        scores = (torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(d_k)).double()      # (B, h, Lq, Lk)
+        weight = torch.exp(scores - scores.amax(dim=-1, keepdim=True).detach())
+        x = value.double()                                                                    # (B, 1, Lk, dim)
+        m = torch.ones_like(x) if mask is None else (mask != 0).to(x.dtype)
+        empty = m.sum(dim=-2, keepdim=True) == 0      # nothing observed: uniform weights
+        total = torch.matmul(weight, m)
+        out = torch.matmul(weight, m * x) / torch.where(empty, torch.ones_like(total), total)
+        out = torch.where(empty, x.mean(dim=-2, keepdim=True).expand_as(out), out)
+        return out.to(value.dtype), None
     
     
     def forward(self, query, key, value, mask=None, dropout=None):

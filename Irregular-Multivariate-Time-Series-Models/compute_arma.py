@@ -46,6 +46,9 @@ _RUN_DIR = 'best_per_taxon'
 # Minimum observed points to fit an ARMA; otherwise the constant-mean fallback is used.
 _MIN_FIT_OBS = 12
 
+# Gapped split (--gap-split), set in main(); see _gap_split_positions.
+_GAP_SPLIT = False
+
 
 # Dataset configuration
 
@@ -157,6 +160,26 @@ def _build_windows(series, valid_indices, starts, seq_len, pred_len):
             np.stack(ys, 0), np.stack(offs, 0).astype(int))
 
 
+def _gap_split_positions(first_target, last_target, n_train, n_val):
+    """Positions of the gapped train and validation windows (as --split_gap 1 in the neural arms).
+
+    Test windows are unchanged. Validation is the last n_val windows whose every target
+    precedes the first test target; training is every earlier window whose every target
+    precedes the first validation target.
+    """
+    first_target = np.asarray(first_target)
+    last_target = np.asarray(last_target)
+    t0 = n_train + n_val
+    cand = np.flatnonzero(last_target[:t0] < first_target[t0])
+    if len(cand) == 0:
+        raise ValueError('gap split: no validation window ends before the first test target')
+    val = cand[-n_val:]
+    train = np.flatnonzero(last_target[:val[0]] < first_target[val[0]])
+    if len(train) == 0:
+        raise ValueError('gap split: no training window ends before the first validation target')
+    return train, val
+
+
 def _load_dataset(series, n_rows, obs_rows, seq_len, pred_len):
     """Observation-anchored windows and their 80/10/10 split for one cell.
 
@@ -191,6 +214,18 @@ def _load_dataset(series, n_rows, obs_rows, seq_len, pred_len):
 
     val_starts = starts[n_train:n_train + n_val]
     test_starts = starts[n_train + n_val:]
+    if _GAP_SPLIT:
+        # The fit block ends at the first validation window's start and moves with it.
+        first_t = np.array([int(valid_indices[valid_indices >= int(r) + seq_len][0]) for r in starts])
+        last_t = np.array([int(valid_indices[valid_indices >= int(r) + seq_len][:pred_len][-1])
+                           for r in starts])
+        try:
+            tr_pos, va_pos = _gap_split_positions(first_t, last_t, n_train, n_val)
+        except ValueError as e:
+            print(f"  [skip] {e}")
+            return None
+        val_starts = starts[va_pos]
+        n_train, n_val = len(tr_pos), len(va_pos)
 
     val_x, val_xmask, val_y, val_off = _build_windows(
         series, valid_indices, val_starts, seq_len, pred_len)
@@ -432,6 +467,7 @@ def _run_cell(
                              "chosen on validation forecast MAE; no refit",
         "arma_missing_data": "native Kalman-filter NaN handling (no imputation)",
         "arma_d":            d,
+        "split_gap":         int(_GAP_SPLIT),
         "dataset_name":      dataset_name,
         "dataset_root_path": str(data_root),
         "dataset_file_name": cfg.csv_rel,
@@ -551,9 +587,13 @@ def main():
                         help="First N valid prediction timesteps to evaluate per sample")
     parser.add_argument("--n-jobs", type=int, default=8,
                         help="Parallel workers over taxa (default 8)")
+    parser.add_argument("--gap-split", action="store_true",
+                        help="Gapped split, as --split_gap 1 in the neural arms (benchmark)")
     parser.add_argument("--force", action="store_true",
                         help="Recompute cells that already have results on disk")
     args = parser.parse_args()
+    global _GAP_SPLIT
+    _GAP_SPLIT = bool(args.gap_split)
 
     results_dir = Path(args.results_dir).resolve()
     data_root = Path(args.data_root_dir).resolve()
@@ -573,6 +613,7 @@ def main():
     print(f"Selection    : per-taxon, validation forecast MAE (no test data)")
     print(f"Missing data : native Kalman NaN handling (no imputation)")
     print(f"Workers      : {args.n_jobs}")
+    print(f"Gap split    : {_GAP_SPLIT}")
 
     compute_and_save_arma(
         results_dir=results_dir,

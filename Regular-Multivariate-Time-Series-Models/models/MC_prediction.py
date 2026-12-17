@@ -2,7 +2,8 @@
 #
 # Returns a (B, pred_len, V) tensor; RevIN, simplex projection and the loss are handled
 # by exp_long_term_forecasting. The output head and padding follow the original
-# create_graph_model. Modes: joint (default), individual=True, or mc_cluster_mode='abund'.
+# create_graph_model. Modes: joint (default), individual=True, or mc_cluster_mode='abund',
+# which groups taxa ranked by mean training abundance into clusters of n_per_group.
 # The adjacency is learned by graphical lasso on the training rows only
 # (--mc_graph_source train); 'all' reproduces the original's full-series fit.
 
@@ -12,6 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+from layers.TargetTime import TargetTimeHead, target_time_enabled, require_target_time
 
 
 
@@ -126,6 +128,7 @@ class _ClusterTCN(nn.Module):
         pred_len         : int,
         mc_use_timestamps: bool,
         adj_matrix       : np.ndarray | None = None,
+        target_time      : bool = False,
     ):
         super().__init__()
         self.mc_use_timestamps = mc_use_timestamps
@@ -160,9 +163,12 @@ class _ClusterTCN(nn.Module):
 
         self.end_conv1 = linear(skip_ch, skip_ch)
         self.end_conv2 = linear(skip_ch, pred_len)
+        # --target_time 1 (layers/TargetTime.py): the 1x1 output head also takes tau.
+        if target_time:
+            self.tt_head = TargetTimeHead(skip_ch, pred_len)
 
-    def forward(self, x: Tensor, x_mark: Tensor | None) -> Tensor:
-        """x: (B, T, V_cluster) -> (B, pred_len, V_cluster)"""
+    def forward(self, x: Tensor, x_mark: Tensor | None, tau: Tensor | None = None) -> Tensor:
+        """x: (B, T, V_cluster) -> (B, pred_len, V_cluster); tau (B, pred_len) or None"""
         B, T, V = x.shape
 
         inp = x.permute(0, 2, 1).unsqueeze(1)            # (B, 1, V, T)
@@ -199,7 +205,11 @@ class _ClusterTCN(nn.Module):
         out = F.relu(skip)
         out = out.mean(dim=-1, keepdim=True)             # (B, skip_ch, V, 1) ≡ TF reduce_mean(axis=-2)
         out = F.relu(self.end_conv1(out))                # (B, skip_ch, V, 1)
-        out = self.end_conv2(out)                        # (B, pred_len, V, 1)
+        z = out
+        out = self.end_conv2(z)                          # (B, pred_len, V, 1)
+        if tau is not None:                              # --target_time 1: + tau_j (U_j z + v_j)
+            out = self.tt_head(z.permute(0, 2, 3, 1), out.permute(0, 2, 3, 1),
+                               tau[:, None, None, :]).permute(0, 3, 1, 2)
         out = out.squeeze(-1)                            # (B, pred_len, V)
         return out
 
@@ -240,6 +250,7 @@ class Model(nn.Module):
         self.n_layers = n_layers
         self.receptive_field = _receptive_field(n_blocks, n_layers, kernel_size)
 
+        self.target_time = target_time_enabled(configs)
         self.mc_use_timestamps = int(getattr(configs, 'mc_use_timestamps', 0))
         mc_graph_path          = getattr(configs, 'mc_graph_matrix_path', None)
         if mc_graph_path in ('', 'none', 'None'):
@@ -265,11 +276,20 @@ class Model(nn.Module):
             if remainder > 0:
                 cluster_sizes.append(remainder)
 
+            order = np.arange(self.enc_in)
+            if graph_data is not None:
+                mean_abundance = np.nanmean(np.asarray(graph_data, dtype=np.float64), axis=0)
+                order = np.argsort(-mean_abundance, kind='stable')
+                print('[MC_prediction] taxa ranked by mean training abundance; first cluster:',
+                      dict(zip(order[:n_per_group].tolist(), mean_abundance[order[:n_per_group]].round(4).tolist())))
+            else:
+                print('[MC_prediction] no series supplied: clusters follow the column order')
             self.cluster_indices: list[list[int]] = []
             start = 0
             for sz in cluster_sizes:
-                self.cluster_indices.append(list(range(start, start + sz)))
+                self.cluster_indices.append(order[start:start + sz].tolist())
                 start += sz
+            self.register_buffer('column_rank', torch.as_tensor(np.argsort(order), dtype=torch.long), persistent=False)
 
             # Per-cluster adjacency: explicit override, else learned from the cluster's columns.
             adj_matrices = getattr(configs, 'mc_cluster_adj_matrices', None)
@@ -283,6 +303,7 @@ class Model(nn.Module):
                     dropout, gcn_order, self.pred_len,
                     mc_use_timestamps=bool(self.mc_use_timestamps),
                     adj_matrix=adj_matrices[i] if adj_matrices is not None else None,
+                    target_time=self.target_time,
                 )
                 for i, sz in enumerate(cluster_sizes)
             ])
@@ -322,10 +343,12 @@ class Model(nn.Module):
 
             self.end_conv1 = linear(skip_ch, skip_ch)
             self.end_conv2 = linear(skip_ch, self.pred_len)
+            if self.target_time:
+                self.tt_head = TargetTimeHead(skip_ch, self.pred_len)
 
 
     # ------------------------------------------------------------------
-    def _forecast_core(self, x: Tensor, x_mark: Tensor | None) -> Tensor:
+    def _forecast_core(self, x: Tensor, x_mark: Tensor | None, tau: Tensor | None = None) -> Tensor:
         """Joint / individual graph-TCN pass. x: (B, T, V) -> (B, pred_len, V)."""
         B, T, V = x.shape
 
@@ -364,35 +387,41 @@ class Model(nn.Module):
         out = F.relu(skip)
         out = out.mean(dim=-1, keepdim=True)             # (B, skip_ch, V, 1) ≡ TF reduce_mean(axis=-2)
         out = F.relu(self.end_conv1(out))                # (B, skip_ch, V, 1)
-        out = self.end_conv2(out)                        # (B, pred_len, V, 1)
+        z = out
+        out = self.end_conv2(z)                          # (B, pred_len, V, 1)
+        if tau is not None:                              # --target_time 1: + tau_j (U_j z + v_j)
+            out = self.tt_head(z.permute(0, 2, 3, 1), out.permute(0, 2, 3, 1),
+                               tau[:, None, None, :]).permute(0, 3, 1, 2)
         out = out.squeeze(-1)                            # (B, pred_len, V)
         return out
 
     # ------------------------------------------------------------------
-    def forecast(self, x_enc: Tensor, x_mark_enc: Tensor) -> Tensor:
+    def forecast(self, x_enc: Tensor, x_mark_enc: Tensor, tau: Tensor | None = None) -> Tensor:
         B, T, V = x_enc.shape
 
         if self.mc_cluster_mode == 'abund':
             preds = []
             for tcn, idx in zip(self.cluster_tcns, self.cluster_indices):
-                preds.append(tcn(x_enc[:, :, idx], x_mark_enc))
-            dec_out = torch.cat(preds, dim=-1)           # (B, pred_len, V)
+                preds.append(tcn(x_enc[:, :, idx], x_mark_enc, tau))
+            dec_out = torch.cat(preds, dim=-1)[:, :, self.column_rank]   # (B, pred_len, V), original column order
         elif self.individual:
             x_in = x_enc.permute(0, 2, 1).reshape(B * V, T, 1)
             if self.mc_use_timestamps and x_mark_enc is not None:
                 xm_in = x_mark_enc[:, :, :1].unsqueeze(1).expand(-1, V, -1, -1).reshape(B * V, T, 1)
             else:
                 xm_in = None
-            pred = self._forecast_core(x_in, xm_in)      # (B*V, pred_len, 1)
+            tau_in = tau.repeat_interleave(V, dim=0) if tau is not None else None  # rows b*V + v
+            pred = self._forecast_core(x_in, xm_in, tau_in)  # (B*V, pred_len, 1)
             dec_out = pred.reshape(B, V, self.pred_len).permute(0, 2, 1)
         else:
-            dec_out = self._forecast_core(x_enc, x_mark_enc)
+            dec_out = self._forecast_core(x_enc, x_mark_enc, tau)
 
         return dec_out
 
     # ------------------------------------------------------------------
-    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
+    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None, target_time=None):
         if self.task_name in ('long_term_forecast', 'short_term_forecast'):
-            dec_out = self.forecast(x_enc, x_mark_enc)
+            tau = target_time if require_target_time(self, target_time) else None
+            dec_out = self.forecast(x_enc, x_mark_enc, tau)
             return dec_out[:, -self.pred_len:, :]        # (B, pred_len, V)
         return None

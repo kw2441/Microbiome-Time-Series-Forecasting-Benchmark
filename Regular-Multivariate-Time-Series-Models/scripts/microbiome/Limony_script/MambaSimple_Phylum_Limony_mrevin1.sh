@@ -41,6 +41,8 @@ label_len=$((seq_len / 2))
 python -u run.py \
   --task_name long_term_forecast \
   --is_training 1 \
+  --split_gap 1 \
+  --target_time 1 \
   --root_path $dataset_root_path \
   --data_path $dataset_file_name \
   --freq d \
@@ -59,7 +61,7 @@ python -u run.py \
   --c_out 39 \
   --d_model 512 \
   --n_heads 8 \
-  --d_ff 2048 \
+  --d_ff 16 \
   --dropout 0.1 \
   --batch_size 16 \
   --des 'Exp' \

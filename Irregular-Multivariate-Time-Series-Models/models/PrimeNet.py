@@ -1,24 +1,10 @@
-# Adapted from https://github.com/Ladbaby/PyOmniTS (2309da3)
-import math
-from pathlib import Path
-
-import numpy as np
+# Adapted from https://github.com/Ladbaby/PyOmniTS (2309da3) and https://github.com/ranakroychowdhury/PrimeNet
 import torch
 import torch.nn as nn
 from einops import *
 from torch import Tensor
 
-from layers.PrimeNet.models import (
-    TimeBERTConfig,
-    TimeBERTForClassification,
-    TimeBERTForInterpolation,
-    TimeBERTForPretraining,
-    TimeBERTForPretrainingV2,
-    TimeBERTForRegression,
-)
-from layers.RevIN.RevIN import MaskedDivMean
-from loss_fns.CrossEntropyLoss import Loss as CrossEntropyLoss
-from loss_fns.MSE import Loss as MSE
+from layers.PrimeNet.models import TimeBERTConfig, TimeBERTForInterpolation
 from utils.ExpConfigs import ExpConfigs
 from utils.globals import logger
 
@@ -29,76 +15,49 @@ class Model(nn.Module):
     - paper link: https://ojs.aaai.org/index.php/AAAI/article/view/25876
     - code adapted from: https://github.com/ranakroychowdhury/PrimeNet
 
-    Note: the provided model weight in original code can only be used on datasets with enc_in=41, thus default to pretraining task
+    The published procedure: (1) self-supervised pretraining of TimeBERT on the input windows
+    (utils/primenet_pretraining.py, called by exp_main before training); (2) fine-tuning of
+    TimeBERTForInterpolation, i.e. the pretrained TimeBERT with a new head, on the task loss. A
+    forecast is an interpolation query at the target times: the target rows enter the sequence with
+    mask 0, next to the observed rows, so that the time attention reads the history.
     '''
     def __init__(
-        self, 
+        self,
         configs: ExpConfigs
     ):
         super(Model, self).__init__()
         self.configs = configs
         self.seq_len = configs.seq_len_max_irr or configs.seq_len
         self.pred_len = configs.pred_len_max_irr or configs.pred_len
-        self.patch_len = configs.patch_len_max_irr or configs.patch_len
+        if configs.task_name not in ["long_term_forecast", "short_term_forecast"]:
+            raise NotImplementedError()
+        assert configs.n_train_stages == 1, "--n_train_stages 1: pretraining runs before the training stage, see utils/primenet_pretraining.py"
 
-        self.rec_hidden = configs.d_model # 128
-        self.embed_time = 128
-        self.classify_pertp = False
-
-        config = TimeBERTConfig(
-            dataset=configs.dataset_name,
+        self.config = TimeBERTConfig(
+            dataset="P12",  # selects the authors' interpolation head for clinical series (physionet, MIMIC-III)
             input_dim=configs.enc_in,
+            pretrain_tasks="full2",
             cls_query=torch.linspace(0, 1., 128),
-            hidden_size=self.rec_hidden,
-            embed_time=self.embed_time,
+            hidden_size=configs.d_model,
+            embed_time=128,
             num_heads=configs.n_heads,
             learn_emb=True,
             freq=configs.freq,
             pooling=configs.primenet_pooling,
-            classify_pertp=self.classify_pertp,
-            max_length=self.seq_len + self.pred_len,
+            max_length=max(self.seq_len + self.pred_len + 1, 512),
             dropout=0.3,
-            temp=0.05,
-            n_classes=configs.n_classes
+            temp=0.05
         )
-        self.model = TimeBERTForPretrainingV2(config)
-        if configs.task_name in ["long_term_forecast", "short_term_forecast", "imputation"]:
-            self.loss_fn_finetune = MSE(config)
-        elif configs.task_name == "classification":
-            '''
-            used at train_stage == 2, i.e., finetuning
-            '''
-            # self.model = TimeBERTForClassification(config)
-            self.loss_fn_finetune = CrossEntropyLoss(config)
-            self.decoder_classification = nn.Sequential(
-                nn.Linear(config.hidden_size, 300),
-                nn.ReLU(),
-                nn.Linear(300, 300),
-                nn.ReLU(),
-                nn.Linear(300, config.n_classes)
-            )
-        else:
-            raise NotImplementedError()
-
-        if self.configs.task_name in ["short_term_forecast", "long_term_forecast"]:
-            self.n_patch_all: int = math.ceil(configs.seq_len / configs.patch_len) + math.ceil(configs.pred_len / configs.patch_len) # pad pred_len to times of patch_len
-        elif self.configs.task_name in ["imputation", "classification"]:
-            self.n_patch_all: int = math.ceil(configs.seq_len / configs.patch_len)
-        else:
-            raise NotImplementedError()
-        self.divmean_layer = MaskedDivMean(num_features=configs.enc_in)
-        self.use_divmean = bool(getattr(configs, 'use_divmean', 0))
+        self.model = TimeBERTForInterpolation(self.config)
 
     def forward(
-        self, 
-        x: Tensor, 
-        x_mark: Tensor | None = None, 
-        x_mask: Tensor | None = None, 
-        y: Tensor | None = None, 
-        y_mark: Tensor | None = None, 
+        self,
+        x: Tensor,
+        x_mark: Tensor | None = None,
+        x_mask: Tensor | None = None,
+        y: Tensor | None = None,
+        y_mark: Tensor | None = None,
         y_mask: Tensor | None = None,
-        y_class: Tensor | None = None,
-        train_stage: int = 1,
         **kwargs
     ):
         # BEGIN adaptor
@@ -109,87 +68,32 @@ class Model(nn.Module):
         if x_mask is None:
             x_mask = torch.ones_like(x, dtype=x.dtype, device=x.device)
         if y is None:
-            if self.configs.task_name in ["short_term_forecast", "long_term_forecast", "imputation"]:
-                logger.warning(f"y is missing for the model input. This is only reasonable when the model is testing flops!")
+            logger.warning(f"y is missing for the model input. This is only reasonable when the model is testing flops!")
             y = torch.ones((BATCH_SIZE, Y_LEN, ENC_IN), dtype=x.dtype, device=x.device)
         if y_mark is None:
             y_mark = repeat(torch.arange(end=y.shape[1], dtype=y.dtype, device=y.device) / y.shape[1], "L -> B L 1", B=y.shape[0])
         if y_mask is None:
             y_mask = torch.ones_like(y, device=y.device, dtype=y.dtype)
-        if y_class is None:
-            if self.configs.task_name == "classification":
-                logger.warning(f"y_class is missing for the model input. This is only reasonable when the model is testing flops!")
-            y_class = torch.ones((BATCH_SIZE), dtype=x.dtype, device=x.device)
-
-        if self.configs.task_name in ["short_term_forecast", "long_term_forecast"]:
-            assert (self.seq_len + self.pred_len) % self.patch_len == 0, f"{self.seq_len+self.pred_len=} should be divisible by {self.patch_len=}"
-            observed_data = torch.cat([x, torch.zeros_like(y).to(y.device)], dim=1).reshape(BATCH_SIZE, self.n_patch_all, self.patch_len, -1)
-            observed_tp = torch.cat([x_mark, y_mark], dim=1).reshape(BATCH_SIZE, self.n_patch_all, self.patch_len, -1)[:, :, :, 0]
-            observed_mask = torch.cat([x_mask, torch.zeros_like(y_mask).to(y_mask.device)], dim=1).reshape(BATCH_SIZE, self.n_patch_all, self.patch_len, -1)
-            interp_mask = torch.cat([torch.zeros_like(x_mask).to(x_mask.device), y_mask], dim=1).reshape(BATCH_SIZE, self.n_patch_all, self.patch_len, -1)
-        elif self.configs.task_name in ["imputation", "classification"]:
-            assert self.seq_len % self.patch_len == 0, f"{self.seq_len=} should be divisible by {self.patch_len=}"
-            observed_data = x.reshape(BATCH_SIZE, self.n_patch_all, self.patch_len, -1)
-            observed_tp = x_mark.reshape(BATCH_SIZE, self.n_patch_all, self.patch_len, -1)[:, :, :, 0]
-            observed_mask = x_mask.reshape(BATCH_SIZE, self.n_patch_all, self.patch_len, -1)
-            interp_mask = y_mask.reshape(BATCH_SIZE, self.n_patch_all, self.patch_len, -1)
-        else:
-            raise NotImplementedError()
         # END adaptor
 
-        if self.use_divmean:
-            x = self.divmean_layer(x, "norm", None)
+        # One sequence per window: rows in time order (observed rows, then the
+        # target rows with value 0 and mask 0), zeros behind them.
+        PRED_LEN = y.shape[1]
+        padding = torch.cat([x_mask.sum(dim=-1) == 0, torch.zeros_like(y_mask[:, :, 0], dtype=torch.bool)], dim=1)
+        order = torch.argsort(padding.long(), dim=1, stable=True)
+        time = torch.cat([x_mark[:, :, 0], y_mark[:, :, 0]], dim=1).masked_fill(padding, 0.0).gather(1, order)
+        index = order.unsqueeze(-1).expand(-1, -1, ENC_IN)
+        value = torch.cat([x * x_mask, torch.zeros_like(y)], dim=1).gather(1, index)
+        mask = torch.cat([x_mask, torch.zeros_like(y_mask)], dim=1).gather(1, index)
 
-        out = self.model(
-            torch.cat((observed_data, observed_mask, interp_mask), dim=-1),
-            observed_tp
-        ) # "loss", "cl_loss", "mse_loss", "correct_num", "total_num", "pred", "cls_pooling", "last_hidden_state"
-        if self.configs.task_name in ["short_term_forecast", "long_term_forecast", "imputation"]:
-            pred = rearrange(
-                out['pred'], 
-                "(B N_PATCH) L N -> B (N_PATCH L) N", 
-                B=BATCH_SIZE,
-                N_PATCH=self.n_patch_all,
-            )
-            f_dim = -1 if self.configs.features == 'MS' else 0
-            PRED_LEN = y.shape[1]
-            if train_stage == 1: # pretraining. Use hybrid loss
-                loss = out["loss"]
-            elif train_stage == 2: # finetuning. Use MSE
-                loss_fn_output = self.loss_fn_finetune(
-                    pred=pred[:, -PRED_LEN:, f_dim:],
-                    true=y[:, :, f_dim:]
-                )
-                loss = loss_fn_output["loss"]
-            else:
-                logger.exception(f"Expect train_stage in [1, 2], got {train_stage=}")
-                exit(1)
-            _ret = {
-                "pred": pred[:, -PRED_LEN:, f_dim:],
-                "true": y[:, :, f_dim:],
-                "mask": y_mask[:, :, f_dim:],
-                "loss": loss
-            }
-            if self.use_divmean:
-                _ret["pred"] = _ret["pred"] * self.divmean_layer.mean[:, :, f_dim:]
-            return _ret
-        elif self.configs.task_name == "classification":
-            pred = self.decoder_classification(out["cls_pooling"].reshape(BATCH_SIZE, -1, self.rec_hidden).mean(1))
-            if train_stage == 1: # pretraining. Use hybrid loss
-                loss = out["loss"]
-            elif train_stage == 2: # finetuning. Use CrossEntropyLoss
-                loss_fn_output = self.loss_fn_finetune(
-                    pred_class=pred,
-                    true_class=y_class
-                )
-                loss = loss_fn_output["loss"]
-            else:
-                logger.exception(f"Expect train_stage in [1, 2], got {train_stage=}")
-                exit(1)
-            return {
-                "pred_class": pred,
-                "true_class": y_class,
-                "loss": loss
-            }
-        else:
-            raise NotImplementedError
+        out = self.model(torch.cat([value, mask], dim=-1), time)        # (B, L, V)
+
+        n_observed = (~padding[:, :SEQ_LEN]).sum(dim=1, keepdim=True)
+        rows = n_observed + torch.arange(PRED_LEN, device=x.device).unsqueeze(0)
+        pred = out.gather(1, rows.unsqueeze(-1).expand(-1, -1, ENC_IN))
+        f_dim = -1 if self.configs.features == 'MS' else 0
+        return {
+            "pred": pred[:, :, f_dim:],
+            "true": y[:, :, f_dim:],
+            "mask": y_mask[:, :, f_dim:]
+        }

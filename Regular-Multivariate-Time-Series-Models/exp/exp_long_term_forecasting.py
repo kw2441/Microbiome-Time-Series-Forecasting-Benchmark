@@ -25,6 +25,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
     def __init__(self, args):
         # Set before super(): _build_model reads it for MC_prediction.
         self.use_mask_revin = bool(getattr(args, 'mask_revin', 0))
+        # --mask_revin 1: observed-row statistics, unobserved rows set to the window mean.
+        # --mask_revin 2: observed-row statistics only, the --impute value reaches the model.
+        self.mask_rezero = int(getattr(args, 'mask_revin', 0)) == 1
         super(Exp_Long_Term_Forecast, self).__init__(args)
         # Parameter-free RevIN applied to every model at the experiment level.
         self.revin_layer = Normalize(args.enc_in, affine=False)
@@ -42,8 +45,25 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         """
         if not self.args.revin:
             return x, None, None
-        x = self.revin_layer(x, 'norm', mask=(mask if self.use_mask_revin else None))
+        x = self.revin_layer(x, 'norm', mask=(mask if self.use_mask_revin else None),
+                             rezero=self.mask_rezero)
+        model = getattr(self.model, 'module', self.model)             # DataParallel
+        if hasattr(model, 'window_stats'):                            # Nonstationary_Transformer
+            model.window_stats = (self.revin_layer.mean, self.revin_layer.stdev)
         return x, self.revin_layer.mean, self.revin_layer.stdev
+
+    def _target_time(self, batch):
+        """(B, pred_len) target times from the loader under --target_time 1, else None."""
+        if not int(getattr(self.args, 'target_time', 0) or 0):
+            return None
+        if len(batch) < 6:
+            raise ValueError('--target_time 1 needs a microbiome loader (target times as 6th element)')
+        return batch[5].float().to(self.device)
+
+    def _call_model(self, batch_x, batch_x_mark, dec_inp, batch_y_mark, tau):
+        if tau is None:
+            return self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+        return self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark, target_time=tau)
 
     def _revin_denorm(self, x):
         """Invert the normalisation applied by the matching _revin_norm call."""
@@ -58,7 +78,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             return dec_inp
         L = self.args.label_len
         dec_inp[:, :L, :] = (dec_inp[:, :L, :] - means) / stdev
-        if self.use_mask_revin and x_mask is not None:
+        if self.mask_rezero and x_mask is not None:
             dec_inp[:, :L, :] = dec_inp[:, :L, :] * x_mask[:, -L:, :]
         return dec_inp
 
@@ -93,7 +113,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         # Under --mask_revin, learn the adjacency from observed rows only, so the graph
         # does not depend on --impute.
         row_mask = getattr(train_data, 'row_mask', None)
-        if self.use_mask_revin and row_mask is not None:
+        if self.mask_rezero and row_mask is not None:
             data_x = data_x.copy()
             data_x[row_mask[:, 0] == 0] = np.nan
             n_obs = int((row_mask[:, 0] == 1).sum())
@@ -142,6 +162,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 # Microbiome loaders yield 5 elements (5th = row mask), stock loaders 4.
                 batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
                 batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
+                tau = self._target_time(batch)
                 batch_x = batch_x.float().to(self.device)
                 batch_y = batch_y.float()
 
@@ -159,9 +180,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                        outputs = self._call_model(batch_x, batch_x_mark, dec_inp, batch_y_mark, tau)
                 else:
-                    outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                    outputs = self._call_model(batch_x, batch_x_mark, dec_inp, batch_y_mark, tau)
                 f_dim = -1 if self.args.features == 'MS' else 0
                 outputs = outputs[:, -self.args.pred_len:, :]
                 outputs = self._revin_denorm(outputs)
@@ -212,6 +233,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 # Microbiome loaders yield 5 elements (5th = row mask), stock loaders 4.
                 batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
                 batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
+                tau = self._target_time(batch)
                 iter_count += 1
                 model_optim.zero_grad()
                 batch_x = batch_x.float().to(self.device)
@@ -230,7 +252,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                        outputs = self._call_model(batch_x, batch_x_mark, dec_inp, batch_y_mark, tau)
                         f_dim = -1 if self.args.features == 'MS' else 0
                         outputs = outputs[:, -self.args.pred_len:, :]
                         outputs = self._revin_denorm(outputs)
@@ -240,7 +262,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                         loss = criterion(outputs, batch_y)
                         train_loss.append(loss.item())
                 else:
-                    outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                    outputs = self._call_model(batch_x, batch_x_mark, dec_inp, batch_y_mark, tau)
                     f_dim = -1 if self.args.features == 'MS' else 0
                     outputs = outputs[:, -self.args.pred_len:, :]
                     outputs = self._revin_denorm(outputs)
@@ -314,6 +336,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 # Microbiome loaders yield 5 elements (5th = row mask), stock loaders 4.
                 batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
                 batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
+                tau = self._target_time(batch)
                 batch_x = batch_x.float().to(self.device)
                 batch_y = batch_y.float().to(self.device)
 
@@ -330,9 +353,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                        outputs = self._call_model(batch_x, batch_x_mark, dec_inp, batch_y_mark, tau)
                 else:
-                    outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                    outputs = self._call_model(batch_x, batch_x_mark, dec_inp, batch_y_mark, tau)
 
                 f_dim = -1 if self.args.features == 'MS' else 0
                 outputs = outputs[:, -self.args.pred_len:, :]
@@ -445,6 +468,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                         # Microbiome loaders yield 5 elements (5th = row mask), stock loaders 4.
                         batch_x, batch_y, batch_x_mark, batch_y_mark = batch[:4]
                         batch_x_mask = batch[4].float().to(self.device) if len(batch) > 4 else None
+                        tau = self._target_time(batch)
                         batch_x = batch_x.float().to(self.device)
                         batch_y = batch_y.float().to(self.device)
                         batch_x_mark = batch_x_mark.float().to(self.device)
@@ -453,7 +477,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                         dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
                         dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
                         dec_inp = self._revin_norm_dec(dec_inp, means, stdev, batch_x_mask)
-                        out = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                        out = self._call_model(batch_x, batch_x_mark, dec_inp, batch_y_mark, tau)
                         out = out[:, -self.args.pred_len:, :]
                         out = self._revin_denorm(out)
                         out = out.detach().cpu().numpy()

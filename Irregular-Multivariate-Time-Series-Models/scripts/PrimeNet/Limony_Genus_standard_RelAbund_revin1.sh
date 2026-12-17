@@ -41,9 +41,10 @@ for seq_len in 15 30 180 360; do
     for pred_len in 3 5 10; do
     $launch_command main.py \
         --is_training 1 \
+        --split_gap 1 \
         --loss "BrayCurtisLoss" \
         --d_model 128 \
-        --n_train_stages 2 \
+        --n_train_stages 1 \
         --patch_len 3 \
         --n_heads 1 \
         --task_name "short_term_forecast" \
@@ -70,6 +71,7 @@ for seq_len in 15 30 180 360; do
         --save_arrays 1 \
         --save_split_arrays 1 \
         --revin 1 \
-        --collate_fn collate_fn_patch
+        --collate_fn collate_fn \
+        --primenet_pooling bert
     done
 done
