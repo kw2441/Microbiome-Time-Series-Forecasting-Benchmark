@@ -11,7 +11,8 @@ import torch
 def patch_edges(seq_len_td, seq_len, patch_len, span_td):
     """Upper edges of the seq_len // patch_len patches; the last one is the end of the window."""
     n = max(int(seq_len // patch_len), 0)
-    return torch.tensor([(seq_len_td * (i * patch_len) / seq_len) / span_td for i in range(1, n + 1)],
+    step = seq_len_td / seq_len     # one day or hour; divided first, since pandas 2 overflows beyond 106,751 days
+    return torch.tensor([step * (i * patch_len) / span_td for i in range(1, n + 1)],
                         dtype=torch.float64).float()
 
 
